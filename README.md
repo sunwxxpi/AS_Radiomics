@@ -13,6 +13,8 @@ python main.py    # Radiomics + ML 파이프라인. 설정은 config.py 를 직�
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
 
+python analyze_statistics.py --manifest <manifest.json> --output-dir <dir>
+
 tensorboard --logdir DL_Classification/logs/{writer_comment}
 ```
 
@@ -40,11 +42,45 @@ refit 종료 epoch 은 fold 별 best epoch 의 중앙값이라, `weights/{writer
   development 행에 그 행을 학습에 쓴 모델의 임베딩을 주면 융합 분류기가 test 에는 없을 과적합된 표현 위에서 학습된다.
   배정은 `weights/{writer_comment}/cls_fold_assignment.csv` 를 따르고, 산출물이 하나라도 없거나 배정과 어긋나는 케이스가 있으면 추출 전에 멈춘다.
   전부 없을 때도 갈래를 바꾸지 않는다. Radiomics 단독으로 돌릴 생각이면 `ENABLE_DL_EMBEDDING` 을 직접 내린다.
-- 데이터 분할은 고정 hold-out 이고 교차검증이 아니다.
 - Gated 를 켜면 Ensemble 은 실행되지 않는다 — `main.py` 가 gated 분석 직후 반환한다.
 - Gated 는 two-stage 다. Stage 1 이 `GatedFusionLayer` + MLP 를 학습하고, Stage 2 가 fused feature(radiomics 107 + DL 320 = 427)로 LR/MLP1/MLP2 를 학습한다.
   Stage 1 이 조기 종료를 판단할 검증 fold 가 필요해 gated 갈래만 자기 5-fold 를 돌아 결과가 다섯 벌 나온다. 나머지 갈래는 한 벌이다.
   `model_validation_summary.csv` 한 표에 두 stage 결과가 섞여 있다 — `GatedMLP` 이 Stage 1 의 torch 헤드고, `LR`/`MLP1`/`MLP2` 는 Stage 2 의 sklearn 분류기다.
+
+### 통계 계층
+
+`analyze_statistics.py` 는 위 갈래들이 남긴 test 확률 CSV 만 읽어 95% CI 와 제안 모델 대비 Δ macro-AUROC 검정을 낸다.
+영상도 모델도 열지 않아 몇 번을 돌려도 test 재관측이 아니다.
+구간은 정답 클래스별 표본 수를 유지한 환자 단위 복원추출 2,000회의 percentile 이고, Δ 검정은 **같은 재표본 배열** 위에서 두 갈래를 뺀 뒤 Holm–Bonferroni 로 조정한다.
+
+manifest 는 갈래마다 어느 CSV 의 어느 열을 읽을지 적는다. `proposed` 가 Δ 와 p 값의 기준이고 `sources` 의 이름 중 하나여야 한다.
+`confidence` 는 구간의 신뢰수준, `alpha` 는 유의 판정의 경계이고 둘 다 0 과 1 사이여야 한다.
+
+```json
+{
+  "proposed": "Gated fusion-Lasso-LR",
+  "n_bootstrap": 2000,
+  "random_state": 42,
+  "confidence": 0.95,
+  "alpha": 0.05,
+  "sources": [
+    {"name": "Deep-learning-only",    "layout": "dl",        "path": "DL_Classification/results/{writer_comment}/probs/refit.csv"},
+    {"name": "Gated fusion-Lasso-LR", "layout": "radiomics", "path": "...(run)/fold_N/test_cases_prediction_results.csv",          "model": "LR"},
+    {"name": "Ensemble",              "layout": "ensemble",  "path": "...(run)/fold_oof/ensemble/ensemble_results_fold_oof.csv",   "model": "DL+LR"},
+    {"name": "Gated fusion-MLP",      "layout": "gated_mlp", "path": "...(run)/fold_N/gated_fusion_predictions_fold_N.csv",
+                                      "features": "...(run)/fold_N/gated_fused_features_test.csv"}
+  ]
+}
+```
+
+`layout` 이 확률 컬럼 규약을 고른다.
+`dl` 은 `proba_{class}`, `radiomics` 는 `{model}_{class}_probability`, `ensemble` 은 `{model}_proba_{class}`, `gated_mlp` 은 `prob_{class}` 다.
+`gated_mlp` 만 `case_id` 가 없어 `features` 가 가리키는 특징 CSV 의 test 행 순서로 되살리며, 정답 라벨이 한 건이라도 어긋나면 쓰지 않고 멈춘다.
+확률이 [0, 1] 밖이거나 행 합이 1 이 아니거나 정답에 없는 클래스가 있으면 멈춘다.
+갈래끼리 `case_id` 집합이나 정답이 다르거나 저장된 예측 라벨이 확률의 argmax 와 다를 때도 멈춘다.
+
+`--output-dir` 에 `overall_metrics.csv` · `classwise_metrics.csv` · `agreement.csv` · `auroc_comparison.csv` · `sources.csv` 를 쓴다.
+계층을 고쳤으면 `python stats/self_check.py` 로 확인한다 — 45초쯤 걸리고 실패가 있으면 종료코드 1 이다.
 
 ## 데이터
 
@@ -138,8 +174,6 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `FEATURE_SELECTION_METHOD` | `'lasso'` | `'lasso'`/`'rfe'`/`'univariate'`/`'mutual_info'`/`'random_forest'`/`'none'` |
 | `CLASSIFICATION_MODELS` | `['LR', 'MLP1', 'MLP2']` | `MLP1`/`MLP2` 는 은닉층 1개/2개 `MLPClassifier`. `'SVM'`/`'RF'`/`'GB'`/`'KNN'`/`'NB'` 추가 가능 |
 | `CV_FOLDS` | `5` | 특징 선택 내부 CV 전용. 학습/평가는 hold-out 1회다 |
-
-방법별·모델별 세부 파라미터(`RFE_*`, `LASSO_*`, `SVM_*` 등)는 `config.py` 에 그대로 있다.
 
 nnUNet 사전학습 자산은 `DL_NNUNET_CONFIG` 로 묶여 있다 — 아키텍처 plans(COCA), 정규화 통계 plans(AVC), 체크포인트.
 **`DL_NNUNET_CONFIG` 의 파일이 하나라도 없으면 `dl_cls_train.py` 가 학습 시작 전에 멈춘다** — 체크포인트가 없어도 random init 으로 폴백하지 않는다.
