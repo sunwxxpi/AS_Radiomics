@@ -10,6 +10,9 @@ nnU-Net 으로 대동맥 판막 석회화(AVC) 마스크를 얻고, 그 마스�
 ```bash
 python main.py    # Radiomics + ML 파이프라인. 설정은 config.py 를 직접 고친다 (CLI 인자 없음)
 
+python extract_features.py --base-dir ./data/datasets/<데이터셋>   # 특징만 뽑아 CSV 로 저장
+python compare_feature_arms.py                                     # 두 팔 특징 CSV 대조
+
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
 
@@ -28,6 +31,15 @@ refit 종료 epoch 은 fold 별 best epoch 의 중앙값이라, `weights/{writer
 
 `dl_cls_test.py` 도 같은 `--stage` 를 받는다. 융합 갈래가 읽는 DL 확률은 refit 것(`results/{writer_comment}/probs/refit.csv`) 하나다.
 그 가중치가 없으면 그 자리에서 멈춘다. fold 5개 평가는 DL 팔 내부 점검용이라 가중치가 없는 fold 만 건너뛴다.
+
+`extract_features.py` 는 radiomics 와 DL 임베딩을 뽑아 CSV 로만 쓴다 — 분류기는 학습하지 않는다.
+GT 마스크 팔처럼 자기 DL 학습이 없는 데이터셋도 `--base-dir` 로 넘길 수 있다.
+DL 가중치는 `Config.BASE_DIR` 이 정한 `{writer_comment}` 에 묶인 채라 데이터셋을 바꿔도 따라가지 않는다.
+특징 개수가 `RADIOMICS_FEATURE_COUNT` · `DL_EMBEDDING_DIM` 과 다르거나, 행 수가 영상 파일 수와 다르거나, `case_id` 가 겹치거나 결측이 있으면 CSV 를 쓰지 않는다.
+출력은 `--mode` 별로 갈라 쓴다 — 모드가 라벨 어휘를 바꾸므로 한자리에 두면 다른 모드의 CSV 를 그대로 읽는다.
+
+`compare_feature_arms.py` 는 두 팔의 CSV 가 `case_id` 로 바로 짝지어지는지 확인한 뒤, 케이스마다 crop 창·임베딩·radiomics 가 두 팔에서 같은지를 남긴다.
+crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 하므로, 둘이 어긋나는 케이스가 있으면 종료코드 1 이다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -170,6 +182,7 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `DL_NUM_FOLDS` | `5` | DL cross-fitting fold 수. `dl_cls_train.py --fold` 기본값이고 다른 값을 주면 시작 전에 멈춘다 |
 | `DL_COMMENT_WRITER` | `f'{type}_{D}_{H}_{W}_{DL_DATASET_TAG}'` | 가중치·결과 디렉토리 이름. `DL_DATASET_TAG` 가 `BASE_DIR` 의 폴더 이름이라 데이터셋을 바꾸면 이름도 같이 바뀐다 |
 | `RESAMPLED_SPACING` | `[0.3828125, 0.3828125, 3.0]` | radiomics 추출 전 목표 spacing `[x, y, z]` mm. `None` 이면 원본 |
+| `RADIOMICS_FEATURE_COUNT` / `DL_EMBEDDING_DIM` | `107` / `320` | 특징 CSV 를 쓰거나 대조하기 전에 절댓값으로 맞춰 보는 개수. 합 427 이 concat fusion 차원이다 |
 | `ENABLE_DILATION` / `DILATION_ITERATIONS` | `False` / `1` | 마스크 팽창. 켜면 결과 디렉토리 이름에 `_dil{N}` 이 붙는다 |
 | `FEATURE_SELECTION_METHOD` | `'lasso'` | `'lasso'`/`'rfe'`/`'univariate'`/`'mutual_info'`/`'random_forest'`/`'none'` |
 | `CLASSIFICATION_MODELS` | `['LR', 'MLP1', 'MLP2']` | `MLP1`/`MLP2` 는 은닉층 1개/2개 `MLPClassifier`. `'SVM'`/`'RF'`/`'GB'`/`'KNN'`/`'NB'` 추가 가능 |
@@ -190,6 +203,13 @@ radiomics_analysis_results/{dataset_type}/{feature_method}/{mode}/{run_name}/[fo
 ├── gated_fusion_predictions_fold_{N}.csv         # Gated 전용. GatedMLP 예측 확률
 ├── lasso_feature_analysis.csv
 └── {model}_confusion_matrix.png, {model}_multiclass_{ROC,PR}_curve.png
+
+extracted_features/{mode}/
+├── {dataset 이름}/features.csv                      # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
+├── {dataset 이름}/log.txt                           # 설정 요약, 건너뛴 케이스, 축퇴 마스크 팽창 기록
+└── arm_comparison.csv                               # 두 팔 케이스별 대조
+
+`radiomics_analysis_results/` 는 실행마다 새로 생기지만 `extracted_features/` 는 뒤 단계가 전부 입력으로 읽는다. 지우면 GPU 로 655건을 다시 뽑아야 한다.
 
 DL_Classification/
 ├── weights/{writer_comment}/cls_fold_assignment.csv # development 322 의 patient_id → fold

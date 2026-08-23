@@ -8,6 +8,8 @@ class Config:
     BASE_DIR = './data/datasets/Dataset004_mix_KUDH0467rm_cropped'
     LABEL_FILE = './data/AS_CRF.csv'
     BASE_OUTPUT_DIR = './radiomics_analysis_results'
+    # 실행마다 새로 생기는 결과와 달리 뒤 단계가 전부 입력으로 읽는 산출물이라 출력 루트 밖에 둔다.
+    EXTRACTED_FEATURES_DIR = './extracted_features'
     
     IMAGE_TR_DIR = os.path.join(BASE_DIR, 'imagesTr')
     LABEL_TR_DIR = os.path.join(BASE_DIR, 'labelsTr')
@@ -61,6 +63,10 @@ class Config:
     # 리샘플링 후 선·점으로 축퇴해 PyRadiomics 가 거부하는 마스크만 팽창시켜 한 번 재시도한다.
     # 0 이면 그대로 실패시킨다. ENABLE_DILATION 과 달리 실패한 케이스에만 걸린다.
     DEGENERATE_MASK_DILATION_ITERATIONS = 1
+
+    # 특징 CSV 를 쓰거나 대조하기 전에 개수를 절댓값으로 맞춰 보는 기준. 원고 Table 2 의 features 열이 이 둘과 합 427 이다.
+    RADIOMICS_FEATURE_COUNT = 107
+    DL_EMBEDDING_DIM = 320
     
     @classmethod
     def get_dl_model_paths(cls):
