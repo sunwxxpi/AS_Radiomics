@@ -13,8 +13,12 @@ python main.py    # Radiomics + ML 파이프라인. 설정은 config.py 를 직�
 python extract_features.py --base-dir ./data/datasets/<데이터셋>   # 특징만 뽑아 CSV 로 저장
 python compare_feature_arms.py                                     # 두 팔 특징 CSV 대조
 
+python run_branch.py --branch radiomics|concat|gated|ensemble      # 뽑아 둔 특징 CSV 로 갈래 하나를 학습·평가
+python evaluate_development.py                                     # development 322 안에서만 여섯 후보를 견주는 계측기
+
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
+python DL_Classification/dl_cls_test.py --stage development        # development 확률 CSV. test 를 열지 않는다
 
 python analyze_statistics.py --manifest <manifest.json> --output-dir <dir>
 
@@ -31,6 +35,9 @@ refit 종료 epoch 은 fold 별 best epoch 의 중앙값이라, `weights/{writer
 
 `dl_cls_test.py` 도 같은 `--stage` 를 받는다. 융합 갈래가 읽는 DL 확률은 refit 것(`results/{writer_comment}/probs/refit.csv`) 하나다.
 그 가중치가 없으면 그 자리에서 멈춘다. fold 5개 평가는 DL 팔 내부 점검용이라 가중치가 없는 fold 만 건너뛴다.
+`--stage development` 는 test 를 열지 않고 fold 모델이 자기 held-out development fold 만 추론해 `probs/development.csv` 를 남긴다.
+development 계측기의 DL-only 행이 이것이다.
+`--stage all` 에는 안 들어가고, fold 가중치가 하나라도 없으면 행이 모자란 CSV 를 쓰지 않고 멈춘다. 학습 쪽은 `--stage development` 를 받으면 시작 전에 멈춘다.
 
 `extract_features.py` 는 radiomics 와 DL 임베딩을 뽑아 CSV 로만 쓴다 — 분류기는 학습하지 않는다.
 GT 마스크 팔처럼 자기 DL 학습이 없는 데이터셋도 `--base-dir` 로 넘길 수 있다.
@@ -40,6 +47,26 @@ DL 가중치는 `Config.BASE_DIR` 이 정한 `{writer_comment}` 에 묶인 채�
 
 `compare_feature_arms.py` 는 두 팔의 CSV 가 `case_id` 로 바로 짝지어지는지 확인한 뒤, 케이스마다 crop 창·임베딩·radiomics 가 두 팔에서 같은지를 남긴다.
 crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 하므로, 둘이 어긋나는 케이스가 있으면 종료코드 1 이다.
+
+`run_branch.py` 는 `extract_features.py` 가 남긴 CSV 를 입력으로 받아 갈래 하나만 돈다 — 갈래마다 추출을 되풀이하지 않으려는 것이다.
+`--branch` 하나가 특징 선택 방법과 융합 방식·분류기 후보를 다 정하므로 실행 사이에 `config.py` 를 고칠 일이 없다.
+
+| `--branch` | 특징 | `FEATURE_SELECTION_METHOD` | 분류기 | 선행 조건 |
+| --- | --- | --- | --- | --- |
+| `radiomics` | radiomics 107 | `none` | development 5-fold 로 {LR, MLP1, MLP2} 중 선택 | fold 배정 CSV |
+| `concat` | radiomics + DL 427 | `none` | 같은 방식으로 선택 | fold 배정 CSV |
+| `gated` | fused 427 | `lasso` (stage 2) | LR 고정 | fold 배정 CSV |
+| `ensemble` | radiomics 107 + DL 확률 | `none` | radiomics 쪽만 선택 | 위에 더해 `probs/refit.csv` |
+
+- **분류기 선택은 development 5-fold macro-AUROC 최대**이고 동점이면 후보 리스트에서 앞선 것이다. 근거는 `classifier_selection.csv` 에 fold 별로 남는다.
+  test 는 고른 뒤에만 열고, 고른 분류기 하나만 development 322 로 fit 해 test 를 추론한다.
+- **`ensemble` 은 DL 임베딩 없이 돈다.** radiomics-only 확률과 `probs/refit.csv` 를 평균낼 뿐이라 427차원 concat 모델과는 무관하다.
+- 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
+
+`evaluate_development.py` 는 test 를 열지 않고 여섯 후보를 development 322 안에서만 견준다.
+DL 학습과 **같은** 5-fold 로 갈라 fold 별 accuracy · macro-F1 · macro-AUROC 를 내고 C1(제안 모델이 세 지표 다 1위) · C2(융합 4개가 단일 모달 2개보다 macro-AUROC 높음)를 판정한다.
+`dl_cls_test.py --stage development` 가 만든 확률 CSV 가 DL-only 행이라 그것이 선행 조건이다.
+C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 않는다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -55,9 +82,10 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
   배정은 `weights/{writer_comment}/cls_fold_assignment.csv` 를 따르고, 산출물이 하나라도 없거나 배정과 어긋나는 케이스가 있으면 추출 전에 멈춘다.
   전부 없을 때도 갈래를 바꾸지 않는다. Radiomics 단독으로 돌릴 생각이면 `ENABLE_DL_EMBEDDING` 을 직접 내린다.
 - Gated 를 켜면 Ensemble 은 실행되지 않는다 — `main.py` 가 gated 분석 직후 반환한다.
-- Gated 는 two-stage 다. Stage 1 이 `GatedFusionLayer` + MLP 를 학습하고, Stage 2 가 fused feature(radiomics 107 + DL 320 = 427)로 LR/MLP1/MLP2 를 학습한다.
-  Stage 1 이 조기 종료를 판단할 검증 fold 가 필요해 gated 갈래만 자기 5-fold 를 돌아 결과가 다섯 벌 나온다. 나머지 갈래는 한 벌이다.
-  `model_validation_summary.csv` 한 표에 두 stage 결과가 섞여 있다 — `GatedMLP` 이 Stage 1 의 torch 헤드고, `LR`/`MLP1`/`MLP2` 는 Stage 2 의 sklearn 분류기다.
+- Gated 는 two-stage 다. Stage 1 이 `GatedFusionLayer` + MLP 를 학습하고, Stage 2 가 fused feature(radiomics 107 + DL 320 = 427)로 sklearn 분류기를 학습한다.
+  Stage 1 은 DL 팔과 같은 fold 배정으로 5-fold 를 돌아 조기 종료 epoch 만 정하고, 그 중앙값으로 development 322 전체를 다시 학습한다.
+  test 추론과 fused feature 추출은 그 refit 모델 하나로 하므로 결과도 한 벌이다 — fold 하나를 고르면 그 모델만 development 의 4/5 를 본 채 표에 오른다.
+  `model_validation_summary.csv` 한 표에 두 stage 결과가 섞여 있다 — `GatedMLP` 이 Stage 1 의 torch 헤드고, 나머지 행이 Stage 2 의 sklearn 분류기다.
 
 ### 통계 계층
 
@@ -77,17 +105,17 @@ manifest 는 갈래마다 어느 CSV 의 어느 열을 읽을지 적는다. `pro
   "alpha": 0.05,
   "sources": [
     {"name": "Deep-learning-only",    "layout": "dl",        "path": "DL_Classification/results/{writer_comment}/probs/refit.csv"},
-    {"name": "Gated fusion-Lasso-LR", "layout": "radiomics", "path": "...(run)/fold_N/test_cases_prediction_results.csv",          "model": "LR"},
-    {"name": "Ensemble",              "layout": "ensemble",  "path": "...(run)/fold_oof/ensemble/ensemble_results_fold_oof.csv",   "model": "DL+LR"},
-    {"name": "Gated fusion-MLP",      "layout": "gated_mlp", "path": "...(run)/fold_N/gated_fusion_predictions_fold_N.csv",
-                                      "features": "...(run)/fold_N/gated_fused_features_test.csv"}
+    {"name": "Gated fusion-Lasso-LR", "layout": "radiomics", "path": "...(gated run)/test_cases_prediction_results.csv",                 "model": "LR"},
+    {"name": "Ensemble",              "layout": "ensemble",  "path": "...(ensemble run)/ensemble/ensemble_results_fold_ensemble.csv",    "model": "DL+LR"},
+    {"name": "Gated fusion-MLP",      "layout": "gated_mlp", "path": "...(gated run)/gated_fusion_predictions.csv",
+                                      "features": "...(gated run)/gated_fused_features_test.csv"}
   ]
 }
 ```
 
 `layout` 이 확률 컬럼 규약을 고른다.
 `dl` 은 `proba_{class}`, `radiomics` 는 `{model}_{class}_probability`, `ensemble` 은 `{model}_proba_{class}`, `gated_mlp` 은 `prob_{class}` 다.
-`gated_mlp` 만 `case_id` 가 없어 `features` 가 가리키는 특징 CSV 의 test 행 순서로 되살리며, 정답 라벨이 한 건이라도 어긋나면 쓰지 않고 멈춘다.
+`gated_mlp` 은 CSV 에 `case_id` 가 없는 옛 실행만 `features` 가 가리키는 특징 CSV 의 test 행 순서로 되살리며, 정답 라벨이 한 건이라도 어긋나면 쓰지 않고 멈춘다.
 확률이 [0, 1] 밖이거나 행 합이 1 이 아니거나 정답에 없는 클래스가 있으면 멈춘다.
 갈래끼리 `case_id` 집합이나 정답이 다르거나 저장된 예측 라벨이 확률의 argmax 와 다를 때도 멈춘다.
 
@@ -194,15 +222,25 @@ nnUNet 사전학습 자산은 `DL_NNUNET_CONFIG` 로 묶여 있다 — 아키텍
 ## 결과
 
 ```
-classification_runs/{dataset_type}/{feature_method}/{mode}/{run_name}/[fold_{N}/]
-├── log.txt                                       # 실행 로그. run_name 최상단에만 생긴다
+classification_runs/{dataset_type}/{feature_method}/{mode}/{run_name}/[fold_oof/]   # main.py
+classification_runs/{dataset 이름}/{branch}/{타임스탬프}/                            # run_branch.py
+├── log.txt                                       # 실행 로그
 ├── model_validation_summary.csv                  # 모델별 Accuracy / F1 / AUC / AP
 ├── test_cases_prediction_results.csv
+├── classifier_selection{,_summary}.csv           # run_branch.py 의 radiomics·concat·ensemble. development fold 별 성적과 선택
 ├── radiomics_features_{all,train,test}.csv       # Gated 는 gated_fused_features_*.csv
-├── fold_{N}_best_model.pth, gated_training.log   # Gated 전용. Stage 1 체크포인트와 학습 로그
-├── gated_fusion_predictions_fold_{N}.csv         # Gated 전용. GatedMLP 예측 확률
+├── fold_{N}_best_model.pth, refit_model.pth      # Gated 전용. Stage 1 의 CV 체크포인트와 refit 체크포인트
+├── gated_fold_best_epochs.csv, gated_training.log  # Gated 전용. fold 별 best epoch 과 refit 종료 epoch
+├── gated_fusion_predictions.csv                  # Gated 전용. refit 모델의 GatedMLP 예측 확률
 ├── lasso_feature_analysis.csv
 └── {model}_confusion_matrix.png, {model}_multiclass_{ROC,PR}_curve.png
+
+classification_runs/{dataset 이름}/development_eval/{타임스탬프}/                    # evaluate_development.py
+├── fold_metrics.csv, summary.csv                 # 여섯 후보 × fold 별 세 지표와 mean ± sd
+├── classifier_selection.csv                      # radiomics·concat 후보의 fold 별 성적
+├── criteria.csv                                  # C1 · C2 판정
+├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
+└── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그
 
 extracted_features/{mode}/
 ├── {dataset 이름}/features.csv                      # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
@@ -218,12 +256,15 @@ DL_Classification/
 ├── weights/{writer_comment}/refit/refit_model.pth   # development 322 전체로 다시 학습한 모델
 ├── logs/{writer_comment}/{1..5}/, logs/{writer_comment}/refit/  # TensorBoard
 ├── results/{writer_comment}/probs/refit.csv         # test 확률. ensemble 의 선행 조건
-└── results/{writer_comment}/probs/fold_{N}.csv      # fold 별 test 확률. DL 팔 내부 점검용
+├── results/{writer_comment}/probs/fold_{N}.csv      # fold 별 test 확률. DL 팔 내부 점검용
+└── results/{writer_comment}/probs/development.csv   # development 322 의 OOF 확률. 계측기의 선행 조건
 ```
 
-`dataset_type` 은 `BASE_DIR` 이름에서 유도된다.
+`main.py` 쪽 `dataset_type` 은 `BASE_DIR` 이름에서 유도된다.
 `run_name` 은 `default_` 또는 `dl{type}_{D}_{H}_{W}_` 에 `_ensemble` · `_gated` · `_dil{N}` 이 붙고 끝에 `_YYYYMMDD_HHMMSS` 가 온다.
-DL 임베딩을 쓰면 `fold_oof/` 하나가 생기고(gated 는 stage 1 의 CV fold 마다 `fold_{N}/`), Radiomics 단독은 `run_name/` 직속이다.
+DL 임베딩을 쓰면 `fold_oof/` 하나가 생기고 Radiomics 단독은 `run_name/` 직속이다.
+`run_branch.py` 쪽은 특징 CSV 가 가리키는 데이터셋 이름과 갈래로 자리를 잡는다.
+갈래마다 `FEATURE_SELECTION_METHOD` 가 달라 그것을 경로에 두면 radiomics 와 concat 이 한 디렉토리에 섞인다.
 
 ## 규약
 
@@ -231,7 +272,7 @@ DL 임베딩을 쓰면 `fold_oof/` 하나가 생기고(gated 는 stage 1 의 CV 
   `data/preprocessor.py`, `DL_Classification/dl_cls_dataset.py`, `utils/ensemble.py`, `gated_models/` 가 이 순서를 가정한다.
 - **파일명은 위 nnU-Net 패턴을 지킨다.** 어긋난 케이스는 에러 없이 건너뛴다.
 - **DL 확률 CSV 의 컬럼명은 `proba_{class}`** 다. `utils/ensemble.py` 가 이 이름으로 DL/ML 확률을 합친다.
-  Gated 의 `gated_fusion_predictions.csv` 만 `prob_{class}` 를 쓰고 `case_id` 컬럼이 없다.
+  Gated 의 `gated_fusion_predictions.csv` 만 `prob_{class}` 를 쓴다.
 - **메트릭은 multi=One-vs-Rest macro, binary=양성 `severe`** 기준이다. 새 평가 코드도 `trainer/train.py:_calculate_metrics` 와 맞춘다.
   `gated_trainer.py:evaluate_final_performance` 만 예외로 binary 에서도 F1 을 macro 로 계산하므로, binary 모드의 `GatedMLP` 행은 같은 표의 다른 행과 직접 비교되지 않는다.
 - **증강 시드는 두 곳에서 주입된다** — `seed_torch` 의 `monai.utils.set_determinism` 이 `Compose` 가 자식 transform 에 넣을 시드를 정하고,
