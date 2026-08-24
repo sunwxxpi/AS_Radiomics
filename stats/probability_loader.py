@@ -89,16 +89,19 @@ def _read_ensemble(spec):
 
 
 def _read_gated_mlp(spec):
-    """`gated_fusion_predictions_fold_{fold}.csv` — `case_id` 가 없어 특징 CSV 의 test 행 순서로 되살린다.
+    """`gated_pipeline.py` 가 남긴 `gated_fusion_predictions.csv`.
 
-    되살린 짝이 맞는지는 정답 라벨 전량 대조로만 확인할 수 있으므로 한 건이라도 어긋나면 쓰지 않고 멈춘다.
+    `case_id` 가 없는 옛 실행의 CSV 는 특징 CSV 의 test 행 순서로 되살리는데, 되살린 짝은 정답 라벨 전량 대조로만 확인할 수 있어 한 건이라도 어긋나면 멈춘다.
     """
     frame = _read_csv(spec.path, spec)
-    if not spec.features:
-        raise ValueError(f"{spec.name}: gated_mlp 레이아웃은 case_id 를 되살릴 특징 CSV 경로(features)가 있어야 한다")
-
     columns = [f'prob_{label}' for label in CLASS_LABELS]
     _require_columns(frame, ['true_label', 'predicted_label'] + columns, spec, spec.path)
+
+    if 'case_id' in frame.columns:
+        return frame['case_id'], frame['true_label'], frame[columns].to_numpy(dtype=float), frame['predicted_label']
+
+    if not spec.features:
+        raise ValueError(f"{spec.name}: case_id 가 없는 CSV 는 행 순서를 되살릴 특징 CSV 경로(features)가 있어야 한다")
 
     features = _read_csv(spec.features, spec)
     _require_columns(features, ['case_id', 'severity'], spec, spec.features)

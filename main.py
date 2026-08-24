@@ -15,6 +15,7 @@ from utils.file_handler import FileHandler
 from trainer.features_extractor import RadiomicsExtractor
 from trainer.train import ModelTrainer
 from gated_models import run_gated_fusion_analysis
+from trainer.branches import load_fold_assignment
 from utils.ensemble import run_ensemble_for_fold
 
 def run_pipeline():
@@ -146,10 +147,7 @@ def run_pipeline():
                 print(f"총 데이터 케이스 수: {len(combined_features_df)}")
             
             if Config.USE_GATED_FUSION:
-                # gated stage 1 은 자기 5-fold 로 조기 종료를 판단하므로 fold 번호를 받아야 한다.
-                # embedding 은 OOF 한 벌이고 여기서 도는 것은 gated 자신의 CV 다.
-                for gated_fold in range(1, 6):
-                    run_fold_analysis(combined_features_df, gated_fold, mode, output_dir)
+                run_fold_analysis(combined_features_df, 'gated', mode, output_dir)
             else:
                 run_fold_analysis(combined_features_df, 'oof', mode, output_dir)
         else:
@@ -213,7 +211,7 @@ def run_fold_analysis(features_df, fold_name, mode, base_output_dir):
     try:
         # Gated fusion 사용 시 별도 처리
         if Config.USE_GATED_FUSION:
-            run_gated_fusion_analysis(features_df, fold_name, mode, fold_output_dir)
+            run_gated_fusion_analysis(features_df, mode, fold_output_dir, load_fold_assignment())
             return
         # case_id를 인덱스로 변환 (전처리 호환성)
         if 'case_id' in features_df.columns:
