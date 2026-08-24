@@ -49,9 +49,10 @@ def load_config():
     parser.add_argument('--num_classes', type=int, default=3)
     parser.add_argument('--fold', type=int, default=Config.DL_NUM_FOLDS)
     parser.add_argument('--epochs', type=int, default=150)
-    parser.add_argument('--stage', type=str, default='all', choices=['all', 'folds', 'refit'],
+    parser.add_argument('--stage', type=str, default='all', choices=['all', 'folds', 'refit', 'development'],
                        help="학습·평가 대상. all: 5-fold 와 refit 둘 다, folds: 5-fold 만, "
-                            "refit: refit 만 (학습은 fold_best_epochs.csv 에서 종료 epoch 을 읽는다)")
+                            "refit: refit 만 (학습은 fold_best_epochs.csv 에서 종료 epoch 을 읽는다), "
+                            "development: fold 모델이 자기 held-out development fold 만 추론한다 (평가 전용)")
     parser.add_argument('--resume', action='store_true',
                        help="fold_best_epochs.csv 에 기록이 있고 best_model.pth 도 있는 fold 는 다시 돌리지 않고 기록된 값을 쓴다")
     parser.add_argument('--log_step', type=int, default=1)

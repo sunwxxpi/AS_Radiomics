@@ -644,6 +644,11 @@ if __name__ == '__main__':
     seed_torch(42)
     args = load_config()
 
+    if args.stage == 'development':
+        raise ValueError(
+            "--stage development 는 학습할 것이 없는 추론 단계다: 학습은 --stage all / folds / refit 로 돌린다"
+        )
+
     # checkpoint 가 없으면 random init 으로 폴백해 성능이 폭락하고, 정규화 상수 파일이 없으면 다른 상수로 조용히 학습된다.
     if args.model_type == 'nnunet':
         required_files = ['plans_file_arch', 'dataset_json_file', 'checkpoint_file', 'plans_file_norm']

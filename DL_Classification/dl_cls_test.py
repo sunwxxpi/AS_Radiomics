@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import dl_cls_dataset
 from tqdm import tqdm
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Subset
 from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, classification_report, roc_auc_score, average_precision_score
 from dl_cls_model import create_model
 from dl_cls_config import load_config
@@ -148,7 +148,7 @@ def generate_cam_for_samples(model, cam_data_list, class_names, cam_save_dir):
     print(f"--- CAM 생성 완료: {successful_count}/{len(cam_data_list)}개 성공 ---")
 
 
-def save_probabilities_csv(case_ids, labels, probs, class_names, config, run_label):
+def save_probabilities_csv(case_ids, labels, probs, class_names, config, run_label, folds=None):
     """확률값을 CSV 파일로 저장 (앙상블용)
 
     Args:
@@ -157,7 +157,8 @@ def save_probabilities_csv(case_ids, labels, probs, class_names, config, run_lab
         probs: 예측 확률 배열 (N x num_classes)
         class_names: 클래스 이름 리스트
         config: 설정 객체
-        run_label: 파일 이름에 붙일 갈래 이름 ('fold_1' 또는 'refit')
+        run_label: 파일 이름에 붙일 갈래 이름 ('fold_1' · 'refit' · 'development')
+        folds: 행마다 그 행을 추론한 fold 번호. 주면 마지막에 `fold` 컬럼이 붙는다
     """
     # probs 디렉토리 생성
     probs_dir = os.path.join('./DL_Classification', 'results', config.writer_comment, 'probs')
@@ -174,13 +175,19 @@ def save_probabilities_csv(case_ids, labels, probs, class_names, config, run_lab
     for i, class_name in enumerate(class_names):
         data[f'proba_{class_name}'] = probs[:, i]
 
+    if folds is not None:
+        data['fold'] = folds
+
     df = pd.DataFrame(data)
 
     # case_id 기준으로 정렬
     df = df.sort_values(by='case_id').reset_index(drop=True)
 
+    # 쓰다 끊기면 구조는 멀쩡하고 행만 모자란 CSV 가 남아 뒤 단계가 그대로 읽는다.
     output_path = os.path.join(probs_dir, f'{run_label}.csv')
-    df.to_csv(output_path, index=False)
+    temp_path = output_path + '.tmp'
+    df.to_csv(temp_path, index=False)
+    os.replace(temp_path, output_path)
 
 
 def run_inference(model, test_loader, device, run_label, max_cam_samples=10):
@@ -257,10 +264,150 @@ def evaluate_weights(config, model_path, test_loader, device, run_label, class_n
     return labels, probs
 
 
+def load_development_fold_assignment(config, dataset):
+    """development 케이스마다 검증으로 들어간 fold 번호를 담은 배정을 읽어 dataset 과 대조한다.
+
+    배정의 `dataset_index` 는 학습 당시의 dataset 순서라, 지금 순서와 어긋나면 fold 모델이 자기가 학습에 쓴 케이스를 추론한다.
+    `case_id` 로 짝지은 뒤 index 와 라벨까지 맞는지 보고 하나라도 다르면 멈춘다.
+    """
+    assignment_path = os.path.join(config.model_path, config.writer_comment, 'cls_fold_assignment.csv')
+    if not os.path.exists(assignment_path):
+        raise FileNotFoundError(
+            f"fold 배정 기록이 없어 어느 모델이 어느 케이스를 추론할지 정할 수 없다: {assignment_path} — "
+            f"dl_cls_train.py 를 --stage folds 로 먼저 돌린다"
+        )
+
+    assignment = pd.read_csv(assignment_path)
+    absent = [column for column in ('case_id', 'label_idx', 'fold', 'dataset_index') if column not in assignment.columns]
+    if absent:
+        raise ValueError(f"{assignment_path}: fold 배정에 {absent} 컬럼이 없다")
+
+    duplicated = sorted(set(assignment.loc[assignment['case_id'].duplicated(), 'case_id']))
+    if duplicated:
+        raise ValueError(f"{assignment_path}: case_id 가 겹쳐 조인 키로 못 쓴다: {duplicated}")
+
+    dataset_index_of = {}
+    for index, image_path in enumerate(dataset.image_files):
+        case_id = os.path.basename(image_path).replace('_0000.nii.gz', '')
+        if case_id in dataset_index_of:
+            raise ValueError(f"development dataset 에 case_id 가 겹친다: {case_id}")
+        dataset_index_of[case_id] = index
+
+    only_in_assignment = sorted(set(assignment['case_id']) - set(dataset_index_of))
+    only_in_dataset = sorted(set(dataset_index_of) - set(assignment['case_id']))
+    if only_in_assignment or only_in_dataset:
+        raise ValueError(
+            f"{assignment_path} 와 지금 development dataset 의 case_id 가 다르다 "
+            f"(배정에만 {len(only_in_assignment)}건 {only_in_assignment[:5]}, "
+            f"dataset 에만 {len(only_in_dataset)}건 {only_in_dataset[:5]})"
+        )
+
+    mismatched = []
+    for row in assignment.itertuples(index=False):
+        index = dataset_index_of[row.case_id]
+        if index != int(row.dataset_index):
+            mismatched.append(f"{row.case_id}: dataset_index 배정 {int(row.dataset_index)} vs dataset {index}")
+        elif int(dataset.encoded_labels[index]) != int(row.label_idx):
+            mismatched.append(f"{row.case_id}: label_idx 배정 {int(row.label_idx)} vs dataset {int(dataset.encoded_labels[index])}")
+
+    if mismatched:
+        raise ValueError(
+            f"{assignment_path} 의 배정이 지금 development dataset 과 {len(mismatched)}건 어긋난다 "
+            f"({'; '.join(mismatched[:5])}) — 이 가중치는 지금 데이터로 학습된 것이 아니다"
+        )
+
+    return assignment
+
+
+def evaluate_development(config, device):
+    """fold 모델마다 자기 held-out development fold 만 추론해 development 전량의 확률 CSV 를 남긴다.
+
+    test 를 한 번도 안 여는 것이 이 단계의 요점이라 development 영상만 로드한다.
+    """
+    print("AS Development 데이터셋 로딩...")
+    train_set, label_to_idx, _, class_names = dl_cls_dataset.get_as_dataset(
+        config.img_size,
+        mode='train',
+        data_split_mode=config.data_split_mode,
+        data_split_random_state=config.data_split_random_state,
+        test_size_ratio=config.test_size_ratio
+    )
+
+    # 학습용 dataset 은 증강이 달려 있어 그대로 추론하면 같은 케이스가 실행마다 다른 확률을 낸다.
+    eval_set = dl_cls_dataset.make_eval_dataset(train_set, config.img_size)
+
+    config.num_classes = len(class_names)
+    print(f"AS Development 데이터셋 로드 완료. {len(eval_set)}건, 클래스 수: {config.num_classes}")
+    print(f"클래스 매핑: {label_to_idx}")
+    print(f"데이터 분할 모드: {config.data_split_mode}")
+    print()
+
+    assignment = load_development_fold_assignment(config, eval_set)
+
+    # 한 fold 만 빠져도 행이 모자란 CSV 가 남고 뒤 단계는 그것을 그대로 읽는다. 순전파를 시작하기 전에 다 본다.
+    fold_model_paths = {}
+    for fold in range(1, config.fold + 1):
+        if assignment[assignment['fold'] == fold].empty:
+            raise ValueError(f"fold {fold} 의 검증 케이스가 배정에 하나도 없다")
+        model_path = os.path.join(config.model_path, config.writer_comment, str(fold), 'best_model.pth')
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(f"fold {fold} 가중치가 없어 development 전량을 추론할 수 없다: {model_path}")
+        fold_model_paths[fold] = model_path
+
+    all_case_ids, all_labels, all_folds = [], [], []
+    fold_probs = []
+    fold_counts = {}
+
+    for fold in range(1, config.fold + 1):
+        fold_rows = assignment[assignment['fold'] == fold]
+        model_path = fold_model_paths[fold]
+
+        print(f"\n{'='*20} Fold {fold} development 추론 시작 {'='*20}")
+        model = create_model(config)
+        model.load_state_dict(torch.load(model_path))
+
+        if torch.cuda.device_count() > 1:
+            model = nn.DataParallel(model)
+        model = model.to(device)
+
+        expected_case_ids = list(fold_rows['case_id'])
+        fold_indices = [int(index) for index in fold_rows['dataset_index']]
+        fold_loader = DataLoader(Subset(eval_set, fold_indices), batch_size=1, shuffle=False, num_workers=6)
+
+        labels, probs, case_ids, _ = run_inference(
+            model, fold_loader, device, f'development fold_{fold}', max_cam_samples=0
+        )
+
+        if case_ids != expected_case_ids:
+            raise ValueError(f"fold {fold}: 추론한 케이스가 배정과 다르다 — dataset 순서가 학습 당시와 어긋났다")
+
+        all_case_ids.extend(case_ids)
+        all_labels.extend(int(label) for label in labels)
+        all_folds.extend([fold] * len(case_ids))
+        fold_probs.append(probs)
+        fold_counts[fold] = len(case_ids)
+
+    if len(all_case_ids) != len(eval_set):
+        raise ValueError(
+            f"development 추론이 {len(all_case_ids)}행이라 dataset {len(eval_set)}건을 다 못 채웠다 — 배정의 fold 번호를 확인한다"
+        )
+
+    print(f"\nfold 별 추론 건수: {fold_counts}")
+    development_probs = np.concatenate(fold_probs, axis=0)
+    evaluate_single_run(all_labels, development_probs, class_names, config, 'development')
+    save_probabilities_csv(all_case_ids, all_labels, development_probs, class_names, config, 'development', folds=all_folds)
+    print(f"development 확률값 저장 완료: {len(all_case_ids)}행")
+
+
 def main():
     """메인 평가 파이프라인"""
     config = load_config()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # test 데이터셋을 만들지도 않고 끝낸다. development 확률은 test 를 재관측하지 않고 얻는 것이 요점이다.
+    if config.stage == 'development':
+        evaluate_development(config, device)
+        return
 
     # AS Test 데이터셋 로드 (분할 설정 적용)
     print("AS Test 데이터셋 로딩...")
