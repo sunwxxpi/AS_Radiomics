@@ -194,7 +194,7 @@ nnUNet 사전학습 자산은 `DL_NNUNET_CONFIG` 로 묶여 있다 — 아키텍
 ## 결과
 
 ```
-radiomics_analysis_results/{dataset_type}/{feature_method}/{mode}/{run_name}/[fold_{N}/]
+classification_runs/{dataset_type}/{feature_method}/{mode}/{run_name}/[fold_{N}/]
 ├── log.txt                                       # 실행 로그. run_name 최상단에만 생긴다
 ├── model_validation_summary.csv                  # 모델별 Accuracy / F1 / AUC / AP
 ├── test_cases_prediction_results.csv
@@ -209,7 +209,7 @@ extracted_features/{mode}/
 ├── {dataset 이름}/log.txt                           # 설정 요약, 건너뛴 케이스, 축퇴 마스크 팽창 기록
 └── arm_comparison.csv                               # 두 팔 케이스별 대조
 
-`radiomics_analysis_results/` 는 실행마다 새로 생기지만 `extracted_features/` 는 뒤 단계가 전부 입력으로 읽는다. 지우면 GPU 로 655건을 다시 뽑아야 한다.
+`classification_runs/` 는 실행마다 새로 생기지만 `extracted_features/` 는 뒤 단계가 전부 입력으로 읽는다. 지우면 GPU 로 655건을 다시 뽑아야 한다.
 
 DL_Classification/
 ├── weights/{writer_comment}/cls_fold_assignment.csv # development 322 의 patient_id → fold

@@ -6,8 +6,8 @@ __pycache__
 
 docs/
 
-radiomics_analysis_results/
 extracted_features/
+classification_runs/
 
 data/datasets/
 data/datasets_raw/

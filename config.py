@@ -7,7 +7,7 @@ class Config:
     # 경로 설정
     BASE_DIR = './data/datasets/Dataset004_mix_KUDH0467rm_cropped'
     LABEL_FILE = './data/AS_CRF.csv'
-    BASE_OUTPUT_DIR = './radiomics_analysis_results'
+    BASE_OUTPUT_DIR = './classification_runs'
     # 실행마다 새로 생기는 결과와 달리 뒤 단계가 전부 입력으로 읽는 산출물이라 출력 루트 밖에 둔다.
     EXTRACTED_FEATURES_DIR = './extracted_features'
     
@@ -222,7 +222,7 @@ class Config:
         """실행 설정에 따른 출력 디렉토리 생성
 
         디렉토리 구조: base/dataset_type/feature_method/mode/final_name
-        예시: radiomics_analysis_results/total/lasso/multi/dlnnunet_32_384_320_gated_20250930_123456/
+        예시: classification_runs/total/lasso/multi/dlnnunet_32_384_320_gated_20250930_123456/
 
         Returns:
             str: 생성된 출력 디렉토리 경로
