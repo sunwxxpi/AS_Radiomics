@@ -32,6 +32,11 @@ class Config:
     USE_ENSEMBLE = False                 # Soft Voting Ensemble 사용 여부
     USE_GATED_FUSION = False             # True: Gated Fusion, False: 일반 Concat
 
+    # Ensemble 이 radiomics 확률에 주는 가중치 (DL 은 1 에서 뺀 값). None 이면 development held-out 확률에서 고른다.
+    ENSEMBLE_RADIOMICS_WEIGHT = None
+    # 가중치 후보. 끝점을 포함하므로 0 과 1 도 후보다 — 한쪽 팔만 쓰는 것이 제일 나으면 그렇게 나와야 한다.
+    ENSEMBLE_WEIGHT_GRID_STEPS = 21
+
     # DL 모델 설정
     DL_MODEL_TYPE = 'nnunet'            # 'nnunet' 또는 'custom'
     DL_IMG_SIZE = (32, 384, 320)        # 입력 이미지 크기 (D, H, W): nnUNet(32,384,320), Med3D(56,448,448)

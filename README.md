@@ -61,11 +61,14 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
 | `radiomics` | radiomics 107 | `none` | development 5-fold 로 {LR, MLP1, MLP2} 중 선택 | fold 배정 CSV |
 | `concat` | radiomics + DL 427 | `none` | 같은 방식으로 선택 | fold 배정 CSV |
 | `gated` | fused 427 | `lasso` (stage 2) | LR 고정 | fold 배정 CSV |
-| `ensemble` | radiomics 107 + DL 확률 | `none` | radiomics 쪽만 선택 | 위에 더해 `probs/refit.csv` |
+| `ensemble` | radiomics 107 + DL 확률 | `none` | radiomics 쪽만 선택 | 위에 더해 `probs/refit.csv` 와 `probs/development.csv` |
 
 - **분류기 선택은 development 5-fold macro-AUROC 최대**이고 동점이면 후보 리스트에서 앞선 것이다. 근거는 `classifier_selection.csv` 에 fold 별로 남는다.
   test 는 고른 뒤에만 열고, 고른 분류기 하나만 development 322 로 fit 해 test 를 추론한다.
-- **`ensemble` 은 DL 임베딩 없이 돈다.** radiomics-only 확률과 `probs/refit.csv` 를 평균낼 뿐이라 427차원 concat 모델과는 무관하다.
+- **`ensemble` 은 DL 임베딩 없이 돈다.** radiomics-only 확률과 `probs/refit.csv` 를 섞을 뿐이라 427차원 concat 모델과는 무관하다.
+  **50:50 이 아니라 가중 평균이고, 가중치는 development 의 held-out 확률에서 macro-AUROC 가 가장 높은 것으로 고른다.**
+  그래서 `probs/development.csv` 도 선행 조건이다 — test 확률로 고르면 그 뒤의 test 평가가 held-out 이 아니게 된다.
+  고른 값은 `ensemble_weight.csv` 로 남는다. `Config.ENSEMBLE_RADIOMICS_WEIGHT` 에 값을 박으면 고르지 않고 그것을 쓴다.
 - 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
 
 `evaluate_development.py` 는 test 를 열지 않고 여섯 후보를 development 322 안에서만 견준다.
@@ -210,6 +213,7 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `ENABLE_DL_EMBEDDING` | `False` | DL 임베딩 결합 여부. `USE_*` 를 쓰려면 직접 켜야 한다 |
 | `USE_GATED_FUSION` / `USE_ENSEMBLE` | `False` / `False` | 융합 방식 선택 |
 | `CANONICAL_EMBEDDING_SOURCE` | `'refit'` | 표에 오르는 특징 CSV 의 임베딩 출처. 읽는 쪽의 기본 경로와 `extract_features.py` 의 기본 출력 자리를 같이 정한다 |
+| `ENSEMBLE_RADIOMICS_WEIGHT` / `ENSEMBLE_WEIGHT_GRID_STEPS` | `None` / `21` | radiomics 확률의 가중치. `None` 이면 development held-out 확률에서 격자를 훑어 고른다 |
 | `DL_MODEL_TYPE` | `'nnunet'` | `'nnunet'` \| `'custom'`(MONAI ResNet50) |
 | `DL_IMG_SIZE` | `(32, 384, 320)` | (D, H, W). nnUNet 사전학습 patch size. custom 은 `(56, 448, 448)` |
 | `DL_NUM_FOLDS` | `5` | DL cross-fitting fold 수. `dl_cls_train.py --fold` 기본값이고 다른 값을 주면 시작 전에 멈춘다 |
@@ -233,6 +237,7 @@ classification_runs/{dataset 이름}/{branch}/{타임스탬프}/                
 ├── model_validation_summary.csv                  # 모델별 Accuracy / F1 / AUC / AP
 ├── test_cases_prediction_results.csv
 ├── classifier_selection{,_summary}.csv           # run_branch.py 의 radiomics·concat·ensemble. development fold 별 성적과 선택
+├── ensemble_weight.csv                           # ensemble 전용. development 에서 고른 radiomics/DL 가중치
 ├── radiomics_features_{all,train,test}.csv       # Gated 는 gated_fused_features_*.csv
 ├── fold_{N}_best_model.pth, refit_model.pth      # Gated 전용. Stage 1 의 CV 체크포인트와 refit 체크포인트
 ├── gated_fold_best_epochs.csv, gated_training.log  # Gated 전용. fold 별 best epoch 과 refit 종료 epoch
@@ -244,6 +249,7 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 ├── fold_metrics.csv, summary.csv                 # 여섯 후보 × fold 별 세 지표와 mean ± sd
 ├── classifier_selection.csv                      # radiomics·concat 후보의 fold 별 성적
 ├── criteria.csv                                  # C1 · C2 판정
+├── ensemble_weights.csv                          # fold 별로 고른 radiomics 가중치
 ├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
 └── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그
 

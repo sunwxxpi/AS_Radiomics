@@ -22,10 +22,12 @@ from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
 from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
 from stats.metrics import CLASS_LABELS
-from trainer.development_cv import (FOLD_METRICS, FoldPrediction, cross_validate, fit_predict_fold,
-                                    fold_metric_rows, select_classifier, summarize)
 from trainer.branches import (apply_branch_settings, build_fold_splits, default_features_path,
                               dl_columns, get_branch, load_features, load_fold_assignment)
+from trainer.development_cv import (FOLD_METRICS, FoldPrediction, align, blend_predictions,
+                                    cross_validate, fit_predict_fold, fold_metric_rows,
+                                    load_dl_predictions, pooled, select_classifier, summarize)
+from utils.ensemble import choose_radiomics_weight
 from utils.logger import close_logging, setup_logging
 
 # 표에 오르는 이름과 확률 컬럼에 쓸 짧은 키. 순서가 곧 출력 순서다.
@@ -64,88 +66,32 @@ def default_dl_probs_path():
                         DEVELOPMENT_PROBS_CSV_NAME)
 
 
-def load_dl_predictions(path, fold_of_case):
-    """DL 팔이 남긴 development 확률을 fold 별로 가른다.
+def weighted_ensemble(radiomics, dl, steps, pinned=None):
+    """fold 마다 그 fold 의 학습 행에서 가중치를 골라 두 팔의 확률을 섞는다. `pinned` 을 주면 고르지 않고 그 값을 쓴다.
 
-    fold 는 CSV 가 아니라 배정 CSV 를 따른다 — 두 파일이 갈리면 어느 쪽이 맞는지 결과만 보고는 가릴 수 없다.
+    고르는 근거는 그 fold 를 뺀 행들의 held-out 확률이다 — 평가 fold 의 확률로 고르면 그 fold 성적이 held-out 이 아니게 된다.
     """
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"DL 팔의 development 확률을 찾을 수 없다: {path} — dl_cls_test.py 를 --stage development 로 먼저 돌린다"
-        )
+    if pinned is not None and not 0.0 <= float(pinned) <= 1.0:
+        raise ValueError(f"못박은 radiomics 가중치가 {pinned} 다 — 0 과 1 사이여야 한다")
+    case_ids, folds, y_true, radiomics_proba = pooled(radiomics)
+    dl_case_ids, dl_folds, dl_y_true, dl_proba = pooled(dl)
+    if not np.array_equal(case_ids, dl_case_ids):
+        raise ValueError("두 갈래의 케이스가 다르다")
+    if not np.array_equal(folds, dl_folds) or not np.array_equal(y_true, dl_y_true):
+        raise ValueError("두 갈래의 fold 배정이나 정답 라벨이 다르다")
 
-    frame = pd.read_csv(path)
-    columns = [f'proba_{label}' for label in CLASS_LABELS]
-    absent = [column for column in ['case_id', 'true_label_str'] + columns if column not in frame.columns]
-    if absent:
-        raise ValueError(f"{path}: 필요한 컬럼이 없다: {absent}")
-
-    duplicated = frame.loc[frame['case_id'].duplicated(), 'case_id'].tolist()
-    if duplicated:
-        raise ValueError(f"{path}: case_id 가 {len(duplicated)}건 겹친다: {duplicated[:5]}")
-
-    if set(frame['case_id']) != set(fold_of_case):
-        only_probs = sorted(set(frame['case_id']) - set(fold_of_case))
-        only_assignment = sorted(set(fold_of_case) - set(frame['case_id']))
-        raise ValueError(
-            f"{path}: fold 배정과 케이스가 다르다 (확률에만 {len(only_probs)}건 {only_probs[:5]}, "
-            f"배정에만 {len(only_assignment)}건 {only_assignment[:5]})"
-        )
-
-    if 'fold' in frame.columns:
-        recorded = dict(zip(frame['case_id'], frame['fold'].astype(int)))
-        moved = sorted(case_id for case_id, fold in recorded.items() if fold != fold_of_case[case_id])
-        if moved:
-            raise ValueError(f"{path}: fold 가 배정과 다른 케이스가 {len(moved)}건 있다: {moved[:5]}")
-
-    unknown = sorted(set(frame['true_label_str']) - set(CLASS_LABELS))
-    if unknown:
-        raise ValueError(f"{path}: 모르는 클래스가 있다: {unknown}")
-
-    frame = frame.assign(fold=[fold_of_case[case_id] for case_id in frame['case_id']])
-    predictions = []
-    for fold, group in frame.groupby('fold', sort=True):
-        group = group.sort_values('case_id')
-        predictions.append(FoldPrediction(
-            fold=int(fold),
-            case_ids=np.asarray(group['case_id'], dtype=object),
-            y_true=np.array([CLASS_LABELS.index(label) for label in group['true_label_str']], dtype=int),
-            y_proba=group[columns].to_numpy(dtype=float)
-        ))
-    return predictions
-
-
-def align(predictions):
-    """fold 별 예측을 `case_id` 오름차순으로 맞춘 `{fold: FoldPrediction}`."""
-    aligned = {}
-    for prediction in predictions:
-        order = np.argsort(prediction.case_ids)
-        aligned[prediction.fold] = FoldPrediction(
-            fold=prediction.fold,
-            case_ids=prediction.case_ids[order],
-            y_true=prediction.y_true[order],
-            y_proba=prediction.y_proba[order]
-        )
-    return aligned
-
-
-def average_predictions(left, right):
-    """두 갈래의 확률을 케이스마다 평균낸다 — Table 2 note 의 ensemble 정의다."""
-    left_by_fold = align(left)
-    right_by_fold = align(right)
-    if set(left_by_fold) != set(right_by_fold):
-        raise ValueError(f"fold 가 다르다: {sorted(left_by_fold)} vs {sorted(right_by_fold)}")
-
-    averaged = []
-    for fold in sorted(left_by_fold):
-        first, second = left_by_fold[fold], right_by_fold[fold]
-        if not np.array_equal(first.case_ids, second.case_ids):
-            raise ValueError(f"fold {fold}: 두 갈래의 case_id 가 다르다")
-        if not np.array_equal(first.y_true, second.y_true):
-            raise ValueError(f"fold {fold}: 두 갈래의 정답 라벨이 다르다")
-        averaged.append(FoldPrediction(fold, first.case_ids, first.y_true,
-                                       (first.y_proba + second.y_proba) / 2.0))
-    return averaged
+    weight_of_fold = {}
+    for fold in sorted(set(folds)):
+        if pinned is not None:
+            weight_of_fold[fold] = float(pinned)
+            continue
+        training = folds != fold
+        weight_of_fold[fold] = choose_radiomics_weight(radiomics_proba[training], dl_proba[training],
+                                                       y_true[training], steps)
+    source = 'Config 에 박아 둔 값' if pinned is not None else f'{steps}칸 격자에서 고름'
+    print(f"  fold 별 radiomics 가중치 ({source}): "
+          f"{{{', '.join(f'{fold}: {weight:.2f}' for fold, weight in weight_of_fold.items())}}}")
+    return blend_predictions(radiomics, dl, weight_of_fold), weight_of_fold
 
 
 def gated_predictions(development_df, fold_of_case, output_dir):
@@ -302,8 +248,13 @@ def run(args, output_dir):
     print("\n=== Deep-learning-only ===")
     predictions_by_key['dl'] = load_dl_predictions(args.dl_probs, fold_of_case)
 
-    print("\n=== Ensemble (Radiomics-only + Deep-learning-only 확률 평균) ===")
-    predictions_by_key['ensemble'] = average_predictions(predictions_by_key['radiomics'], predictions_by_key['dl'])
+    print("\n=== Ensemble (Radiomics-only + Deep-learning-only 확률 가중 평균) ===")
+    ensemble_predictions, weight_of_fold = weighted_ensemble(
+        predictions_by_key['radiomics'], predictions_by_key['dl'], Config.ENSEMBLE_WEIGHT_GRID_STEPS,
+        Config.ENSEMBLE_RADIOMICS_WEIGHT)
+    predictions_by_key['ensemble'] = ensemble_predictions
+    pd.DataFrame([{'fold': fold, 'radiomics_weight': weight} for fold, weight in weight_of_fold.items()]
+                 ).to_csv(os.path.join(output_dir, 'ensemble_weights.csv'), index=False)
 
     print("\n=== Gated fusion ===")
     apply_branch_settings(get_branch('gated'), args.mode)

@@ -12,6 +12,22 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def choose_radiomics_weight(radiomics_proba, dl_proba, y_true, steps):
+    """두 팔의 확률을 섞을 때 radiomics 쪽에 줄 가중치. DL 은 1 에서 뺀 값을 받는다.
+
+    `steps` 개의 격자를 0 부터 1 까지 훑어 macro-AUROC 가 가장 높은 것을 고르고, 동점이면 앞선 것(DL 쪽에 더 기운 것)을 남긴다.
+    고르는 근거가 되는 확률은 반드시 held-out 이어야 한다 — test 확률로 고르면 그 뒤의 평가가 held-out 이 아니게 된다.
+    """
+    if steps < 2:
+        raise ValueError(f"가중치 격자가 {steps}칸이다 — 2 이상이어야 0 과 1 을 다 훑는다")
+
+    grid = np.linspace(0.0, 1.0, steps)
+    scores = [roc_auc_score(y_true, weight * radiomics_proba + (1.0 - weight) * dl_proba,
+                            multi_class='ovr', average='macro')
+              for weight in grid]
+    return float(grid[int(np.argmax(scores))])
+
+
 class SoftVotingEnsemble:
     """딥러닝 모델과 전통적 ML 모델들의 확률값을 결합하여 Soft Voting Ensemble 수행"""
 
@@ -80,7 +96,8 @@ class SoftVotingEnsemble:
         radiomics_probs_path: str,
         models: List[str] = None,
         output_path: str = None,
-        feature_selection_method: str = 'lasso'
+        feature_selection_method: str = 'lasso',
+        radiomics_weights: Dict[str, float] = None
     ) -> Tuple[pd.DataFrame, Dict]:
         """Soft Voting Ensemble 수행
 
@@ -90,6 +107,7 @@ class SoftVotingEnsemble:
             models (List[str]): 사용할 ML 모델 리스트
             output_path (str): 결과 저장 경로 (None이면 저장하지 않음)
             feature_selection_method (str): 특징 선택 방법 (시각화에 사용)
+            radiomics_weights (Dict[str, float]): ML 모델마다 그 확률에 줄 가중치. None 이면 50:50 평균
 
         Returns:
             Tuple[pd.DataFrame, Dict]: (앙상블 결과 데이터프레임, 성능 메트릭 딕셔너리)
@@ -174,12 +192,17 @@ class SoftVotingEnsemble:
         ensemble_configs = self._create_ensemble_configs(models)
 
         for ensemble_name, model_list in ensemble_configs.items():
+            weights = self._member_weights(model_list, radiomics_weights)
             for label in self.class_labels:
-                prob_cols = [f'{model}_proba_{label}' for model in model_list]
+                columns = {model: f'{model}_proba_{label}' for model in model_list}
                 # 존재하는 컬럼만 선택
-                available_cols = [col for col in prob_cols if col in results.columns]
-                if available_cols:
-                    results[f'{ensemble_name}_proba_{label}'] = results[available_cols].mean(axis=1)
+                available = {model: column for model, column in columns.items() if column in results.columns}
+                if available:
+                    total = sum(weights[model] for model in available)
+                    if total <= 0:
+                        raise ValueError(f"{ensemble_name}: 남은 구성원의 가중치 합이 {total} 이라 확률을 만들 수 없습니다.")
+                    weighted = sum(results[column] * weights[model] for model, column in available.items())
+                    results[f'{ensemble_name}_proba_{label}'] = weighted / total
 
         # 9. 각 앙상블의 최종 예측
         all_ensembles = list(ensemble_configs.keys())
@@ -222,6 +245,27 @@ class SoftVotingEnsemble:
         logger.info("=== Soft Voting Ensemble 완료 ===")
 
         return results, metrics
+
+    def _member_weights(self, model_list: List[str], radiomics_weights: Dict[str, float]) -> Dict[str, float]:
+        """조합 하나의 구성원별 가중치. `radiomics_weights` 가 없으면 균등이라 종전 평균과 같다.
+
+        DL 한 팔과 ML 한 팔의 2-모델 조합에만 가중치를 걸 수 있다 — 셋 이상은 무엇에 1 에서 뺀 값을 줄지 정해져 있지 않다.
+        """
+        if radiomics_weights is None:
+            return {model: 1.0 / len(model_list) for model in model_list}
+
+        others = [model for model in model_list if model != 'DL']
+        if 'DL' not in model_list or len(others) != 1:
+            raise ValueError(f"가중치를 걸 수 있는 것은 DL + ML 한 쌍뿐입니다: {model_list}")
+
+        name = others[0]
+        if name not in radiomics_weights:
+            raise ValueError(f"{name} 의 가중치가 없습니다 (받은 것: {sorted(radiomics_weights)})")
+
+        weight = float(radiomics_weights[name])
+        if not 0.0 <= weight <= 1.0:
+            raise ValueError(f"{name} 의 가중치가 {weight} 입니다 — 0 과 1 사이여야 합니다.")
+        return {'DL': 1.0 - weight, name: weight}
 
     def _create_ensemble_configs(self, models: List[str]) -> Dict[str, List[str]]:
         """앙상블 구성 생성
@@ -453,7 +497,8 @@ def run_ensemble_for_fold(
     radiomics_results_dir: str,
     classification_mode: str,
     models: List[str] = None,
-    feature_selection_method: str = 'lasso'
+    feature_selection_method: str = 'lasso',
+    radiomics_weights: Dict[str, float] = None
 ) -> Tuple[pd.DataFrame, Dict]:
     """DL 확률 파일 하나와 radiomics 확률을 묶어 ensemble 수행
 
@@ -464,6 +509,7 @@ def run_ensemble_for_fold(
         classification_mode (str): 분류 모드
         models (List[str]): 사용할 ML 모델 리스트
         feature_selection_method (str): 특징 선택 방법
+        radiomics_weights (Dict[str, float]): ML 모델마다 그 확률에 줄 가중치. None 이면 50:50 평균
 
     Returns:
         Tuple[pd.DataFrame, Dict]: (앙상블 결과, 성능 메트릭)
@@ -491,7 +537,8 @@ def run_ensemble_for_fold(
         radiomics_probs_path=radiomics_probs_path,
         models=models,
         output_path=output_path,
-        feature_selection_method=feature_selection_method
+        feature_selection_method=feature_selection_method,
+        radiomics_weights=radiomics_weights
     )
 
     return results, metrics
