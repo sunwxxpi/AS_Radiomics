@@ -17,6 +17,7 @@ python run_branch.py --branch radiomics|concat|gated|ensemble      # 뽑아 둔 
 python evaluate_development.py                                     # development 322 안에서만 여섯 후보를 견주는 계측기
 python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
 python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
+python train_gated_end_to_end.py --stage folds|refit|all           # 인코더까지 여는 gated fusion 학습 (--smoke-test 로 배선만 확인)
 
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
@@ -92,6 +93,22 @@ npz 옆 내력이 그것을 뽑은 특징 CSV 의 sha256 을 담아, 행 이름�
 
 `check_embedding_source.py` 는 embedding 만으로 fold 번호를 맞히는 정확도를 낸다.
 좌표계가 한 벌이면 우연 수준(1/fold 수)이고 행마다 다른 fold 모델에서 나왔으면 1.0 에 붙는다. radiomics 를 같은 방식으로 재 대조군으로 둔다.
+
+`train_gated_end_to_end.py` 는 인코더 · gate · 분류 헤드를 한 그래프에 놓고 같이 학습한다.
+임베딩을 얼린 채 뒤에 분류기를 얹으면 융합 갈래의 천장이 DL 팔의 헤드 자신이라, 그 밖으로 나가려면 인코더까지 열어야 한다.
+fold 배정은 `cls_fold_assignment.csv` 를 그대로 쓰고, radiomics 스케일러는 그 fold 의 train 으로만 맞추며, backbone 학습률은 헤드의 `backbone_lr_ratio` 배다.
+인코더 초기 가중치는 그 fold 의 DL 팔 체크포인트에서 온다(`--encoder-init dl`) — fold k 모델은 fold k 를 안 봤다.
+낸 `test_cases_prediction_results.csv` 와 `model_validation_summary.csv` 는 `run_branch.py` 가 내는 것과 이름·컬럼이 같다.
+gate 가 두 입력에 건 가중치 크기는 `gate_weight_norms.csv` 로 남는다 — radiomics 쪽이 DL 쪽보다 훨씬 작으면 융합이 이름뿐이다.
+실행 전에 무작위 입력 한 배치로 **두 입력이 분류 헤드까지 닿는지** 먼저 본다 — 한쪽만 쓰는 그래프가 돼도 학습은 예외 없이 끝나고 표까지 나오기 때문이다.
+`--folds` 로 fold 를 나눠 돌릴 수 있고, 그때는 `--stage folds` 여야 한다 — `--stage all` 은 다섯 fold 의 중앙값으로 종료 epoch 을 정한다.
+`gated_fold_best_epochs.csv` 는 이번에 돌린 fold 만 갈아끼우고 나머지는 남긴다.
+**나눠 돌리는 실행에는 전부 같은 `--output-dir` 을 준다** — 기본 출력 자리가 실행마다 새 타임스탬프라 안 주면 앞 실행의 기록이 안 보인다.
+`--stage refit` 은 fold 가 다 있는지와 그 fold 들이 이번과 같은 설정으로 돌았는지를 같이 본다. 실행 로그는 `logs/<단계>_<타임스탬프>/log.txt` 로 따로 남는다.
+`--smoke-test` 는 몇 케이스짜리 가짜 데이터와 작은 인코더로 한 바퀴 돌려 배선만 본다 — 성적에는 뜻이 없다.
+`--stage` 기본값이 `folds` 라 refit 까지 보려면 `--stage all` 을 준다.
+**`--encoder-init dl` 의 fold k 가중치는 fold k 를 학습에 안 썼지만 어느 epoch 을 저장할지는 fold k 의 val loss 가 골랐다.**
+그래서 그 fold 의 조기 종료가 조금 낙관적이고, test 로 넘어가는 것은 fold 별 best epoch 의 중앙값 하나다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -217,8 +234,10 @@ segmentation 학습 자체는 이 저장소에서 돌지 않는다.
 
 ## 설정 (`config.py:Config`)
 
-`main.py` 파이프라인의 설정 소스다. 예외가 하나 있다 — Gated Stage 1 의 학습 하이퍼파라미터(learning rate, batch size, epoch, patience)와 모델 구조(`hidden_dims=[256, 128]`, `dropout=0.3`)는
-`gated_models/gated_pipeline.py` 안에 하드코딩돼 있고, 그쪽 seed 는 `GatedFusionTrainer` 기본값 42 가 아니라 50 이다.
+`main.py` 파이프라인의 설정 소스다. 하드코딩 예외가 둘 있다.
+Gated Stage 1 의 학습 하이퍼파라미터(learning rate, batch size, epoch, patience)와 모델 구조(`hidden_dims=[256, 128]`, `dropout=0.3`)는
+`gated_models/gated_pipeline.py` 안에 있고, 그쪽 seed 는 `GatedFusionTrainer` 기본값 42 가 아니라 50 이다.
+인코더까지 여는 학습은 `gated_models/end_to_end.py` 의 `END_TO_END_TRAIN_CONFIG` · `END_TO_END_MODEL_CONFIG` 에 있고 seed 는 50 이다.
 DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지만,
 `LABEL_FILE` · `CLASSIFICATION_MODE` · `IMAGE_TR_DIR`/`IMAGE_VAL_DIR` · `DL_NNUNET_CONFIG` 는 그쪽에서도 `Config` 를 직접 읽어 CLI 로 바꿀 수 없다.
 
@@ -272,6 +291,14 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 ├── ensemble_weights.csv                          # fold 별로 고른 radiomics 가중치
 ├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
 └── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그. bank 를 주면 bank_{N}/ 아래로 갈린다
+
+classification_runs/{dataset 이름}/gated_end_to_end/{타임스탬프}/                    # train_gated_end_to_end.py
+├── fold_{N}_best_model.pth, refit_model.pth      # 인코더까지 담긴 체크포인트
+├── gated_fold_best_epochs.csv                    # fold 별 best epoch. refit 종료 epoch 을 이것의 중앙값으로 정한다
+├── gate_weight_norms.csv                         # gate 와 변환층이 두 입력에 건 입력 차원당 평균 |W|
+├── test_cases_prediction_results.csv             # run_branch.py 와 같은 컬럼 규약
+├── model_validation_summary.csv
+└── logs/{단계}_{타임스탬프}/log.txt                  # 실행마다 따로. fold 를 나눠 돌려도 앞선 로그가 안 지워진다
 
 extracted_features/{mode}/
 ├── {dataset 이름}[_{출처}]/features.csv              # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
