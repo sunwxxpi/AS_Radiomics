@@ -9,10 +9,13 @@ from scipy.ndimage import binary_dilation, generate_binary_structure
 from radiomics import featureextractor
 from trainer.dl_embedding_extractor import DLEmbeddingExtractor
 
+EMBEDDING_SOURCES = ('oof', 'refit')
+
+
 class RadiomicsExtractor:
     """Radiomics와 DL embedding 특징을 추출하는 통합 클래스
 
-    Radiomics 는 케이스당 한 번만 뽑는다. DL embedding 은 development 행이면 자기를 검증으로 뺀 fold 모델, test 행이면 refit 모델로 붙인다.
+    Radiomics 는 케이스당 한 번만 뽑는다. DL embedding 을 어느 모델로 뽑을지는 `add_dl_embedding_to_radiomics` 의 `embedding_source` 가 정한다.
     """
     
     def __init__(self, geometry_tolerance=1e-5, enable_dl_embedding=False, dl_model_paths=None, dl_model_type='custom', dl_nnunet_config=None,
@@ -229,18 +232,21 @@ class RadiomicsExtractor:
             
             return {'success': False, 'case_id': case_id}
     
-    def add_oof_dl_features_to_radiomics(self, radiomics_df, fold_assignment_path):
-        """development 행은 그 케이스를 검증으로 뺀 fold 모델로, test 행은 refit 모델로 DL embedding 을 붙인다.
+    def add_dl_embedding_to_radiomics(self, radiomics_df, fold_assignment_path, embedding_source):
+        """행마다 정해진 모델로 DL embedding 을 뽑아 radiomics 에 붙인다.
 
-        development 행에 그 행을 학습에 쓴 모델의 embedding 을 주면 융합 분류기가 test 에는 없을 과적합된 표현 위에서 학습된다.
-        모든 행의 출처를 추출 전에 정하고, 한 행이라도 비거나 차원이 어긋나면 프레임을 만들지 않고 멈춘다.
+        `embedding_source` 는 `'oof'` 나 `'refit'`. `'oof'` 는 development 행마다 그 행을 검증으로 뺀 fold 모델을 쓰고 test 행만 refit 을 쓰는데,
+        fold 모델 5개는 좌표계가 서로 달라 한 표에 섞이지 않는다 — development embedding 만으로 fold 번호가 100% 맞혀지고 융합 갈래가 무너진다.
+        `'refit'` 은 405행을 한 좌표계로 맞추는 대신 development 행이 자기 라벨을 학습에 쓴 모델에서 나온다.
         """
+        if embedding_source not in EMBEDDING_SOURCES:
+            raise ValueError(f"embedding_source 는 {sorted(EMBEDDING_SOURCES)} 중 하나여야 한다: {embedding_source}")
         if not os.path.exists(fold_assignment_path):
             raise FileNotFoundError(f"fold 배정 파일이 없다: {fold_assignment_path} — DL 5-fold 를 먼저 돌린다")
 
         assignment = pd.read_csv(fold_assignment_path)
         fold_of_case = dict(zip(assignment['case_id'], assignment['fold'].astype(int)))
-        source_of_case = self._resolve_embedding_sources(radiomics_df, fold_of_case)
+        source_of_case = self._resolve_embedding_sources(radiomics_df, fold_of_case, embedding_source)
 
         counts = Counter(source_of_case.values())
         print("    DL embedding 출처: " + ", ".join(f"{source}={counts[source]}건" for source in sorted(counts, key=str)))
@@ -267,14 +273,15 @@ class RadiomicsExtractor:
         result_df = pd.DataFrame(combined_features).drop(columns=['image_path'], errors='ignore')
         radiomics_count = len([col for col in result_df.columns
                                if not col.startswith('dl_embedding_') and col not in ['severity', 'case_id', 'data_source']])
-        print(f"    OOF: {radiomics_count}개 radiomics + {embedding_dim}개 DL embedding 특징 ({len(result_df)}건)")
+        print(f"    {embedding_source}: {radiomics_count}개 radiomics + {embedding_dim}개 DL embedding 특징 ({len(result_df)}건)")
 
         return result_df
 
-    def _resolve_embedding_sources(self, radiomics_df, fold_of_case):
+    def _resolve_embedding_sources(self, radiomics_df, fold_of_case, embedding_source):
         """행마다 어느 모델로 embedding 을 뽑을지 `case_id → fold 번호 | 'refit'` 으로 정한다.
 
         추출은 케이스당 수 초라 다 돌린 뒤 실패하면 그 시간을 버린다. 그래서 여기서 한 번에 검사하고 문제를 모아 던진다.
+        배정 확인은 `'refit'` 에서도 그대로 한다 — 배정이 이 코호트와 어긋나면 embedding 출처와 무관하게 뒤 단계의 fold 가 전부 어긋난다.
         """
         source_of_case = {}
         missing_image, missing_assignment, leaked_test, missing_model = [], [], [], []
@@ -291,7 +298,7 @@ class RadiomicsExtractor:
                 if case_id not in fold_of_case:
                     missing_assignment.append(case_id)
                     continue
-                source = fold_of_case[case_id]
+                source = fold_of_case[case_id] if embedding_source == 'oof' else 'refit'
             else:
                 if case_id in fold_of_case:
                     leaked_test.append(case_id)
@@ -315,7 +322,7 @@ class RadiomicsExtractor:
         if missing_model:
             problems.append(f"모델이 없는 케이스 {len(missing_model)}건 {missing_model[:5]}")
         if problems:
-            raise RuntimeError("OOF DL embedding 을 만들 수 없다: " + " / ".join(problems))
+            raise RuntimeError(f"{embedding_source} DL embedding 을 만들 수 없다: " + " / ".join(problems))
 
         return source_of_case
 

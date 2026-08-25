@@ -10,6 +10,9 @@ class Config:
     BASE_OUTPUT_DIR = './classification_runs'
     # 실행마다 새로 생기는 결과와 달리 뒤 단계가 전부 입력으로 읽는 산출물이라 출력 루트 밖에 둔다.
     EXTRACTED_FEATURES_DIR = './extracted_features'
+    # 표에 오르는 특징 CSV 의 embedding 출처. 출처마다 CSV 가 한 벌씩 남아, 정본을 여기서 안 정하면 어느 것으로 낸 표인지 사후에 못 가린다.
+    # 'oof' 는 데이터셋 이름 그대로인 디렉토리, 나머지는 그 이름 뒤에 출처를 붙인 디렉토리를 가리킨다.
+    CANONICAL_EMBEDDING_SOURCE = 'refit'
     
     IMAGE_TR_DIR = os.path.join(BASE_DIR, 'imagesTr')
     LABEL_TR_DIR = os.path.join(BASE_DIR, 'labelsTr')
@@ -314,7 +317,6 @@ class Config:
             print(f"융합 방식: {fusion_type}")
             print(f"DL 모델 타입: {cls.DL_MODEL_TYPE}")
             print(f"DL 이미지 크기: {cls.DL_IMG_SIZE}")
-            print("DL embedding 출처: development=fold 1-5 OOF, test=refit")
         print(f"Soft Voting Ensemble 사용: {cls.USE_ENSEMBLE}")
         print(f"CV 폴드 수: {cls.CV_FOLDS}")
         print("========================")

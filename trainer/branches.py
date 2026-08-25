@@ -5,6 +5,8 @@ Gated fusion 의 stage 2 만 `'lasso'` 다.
 실행 사이에 손으로 고치면 107·427 이 조용히 줄어든 채 표에 오르므로, 갈래 이름 하나가 그 설정을 다 정하게 여기 모은다.
 """
 
+import hashlib
+import json
 import os
 from dataclasses import dataclass, field
 
@@ -17,6 +19,60 @@ META_COLUMNS = ['case_id', 'severity', 'data_source']
 SEVERITY_LABELS = ('normal', 'nonsevere', 'severe')
 DL_COLUMN_PREFIX = 'dl_embedding_feature_'
 DATA_SOURCES = ('train', 'val')
+PROVENANCE_JSON_NAME = 'provenance.json'
+FEATURES_CSV_NAME = 'features.csv'
+
+
+def features_dataset_name(base_dir=None, embedding_source=None):
+    """embedding 출처별 특징 디렉토리 이름.
+
+    `'oof'` 는 데이터셋 이름 그대로고 나머지는 그 뒤에 출처를 붙인다 — 한 디렉토리에 두 출처가 겹치면 어느 것으로 낸 표인지 못 가린다.
+    """
+    source = embedding_source or Config.CANONICAL_EMBEDDING_SOURCE
+    name = os.path.basename(os.path.normpath(base_dir or Config.BASE_DIR))
+    return name if source == 'oof' else f'{name}_{source}'
+
+
+def default_features_path(mode, base_dir=None, embedding_source=None):
+    """특징 CSV 의 기본 경로. 출처를 안 주면 정본으로 정한 출처를 쓴다."""
+    return os.path.join(Config.EXTRACTED_FEATURES_DIR, mode,
+                        features_dataset_name(base_dir, embedding_source), FEATURES_CSV_NAME)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_provenance(features_path):
+    """특징 CSV 옆의 내력 파일. 없으면 `None` — 이 파일이 생기기 전에 뽑은 CSV 다.
+
+    CSV 자체에는 어느 데이터셋·어느 embedding 출처에서 나왔는지가 안 남아, 두 벌을 놓고 뒤에 가릴 방법이 없다.
+    사이드카는 자기가 설명하는 CSV 의 sha256 을 담는다 — 두 파일을 한 번에 바꿀 수 없어서, 대조하지 않으면 낡은 사이드카가 새 CSV 를 설명한 채 남는다.
+    링크를 푼 자리를 먼저 보고 없으면 링크가 있던 자리를 본다 — 어느 쪽이든 해시가 안 맞으면 거절하므로, 심어 둔 사이드카는 자리와 무관하게 걸린다.
+    읽다 실패하면 예외를 낸다. 못 읽은 것을 없는 것으로 치면 심어 둔 사이드카가 경고 한 줄로 통과한다.
+    """
+    resolved = os.path.realpath(features_path)
+    actual = file_sha256(resolved)
+    candidates = [os.path.join(os.path.dirname(resolved), PROVENANCE_JSON_NAME),
+                  os.path.join(os.path.dirname(os.path.abspath(features_path)), PROVENANCE_JSON_NAME)]
+
+    path = next((c for c in candidates if os.path.exists(c)), None)
+    if path is None:
+        return None
+
+    with open(path, encoding='utf-8') as handle:
+        provenance = json.load(handle)
+    # json.load 는 목록·문자열·null 도 돌려준다. dict 로 가정하고 .get 을 부르면 AttributeError 가 호출부의 except 를 빠져나간다.
+    if not isinstance(provenance, dict):
+        raise RuntimeError(f"{path} 가 객체가 아니다 ({type(provenance).__name__})")
+    if provenance.get('features_sha256') != actual:
+        raise RuntimeError(f"{path} 는 {os.path.basename(resolved)} 의 내력이 아니다 "
+                           f"(기록 {str(provenance.get('features_sha256'))[:12]}… · 실제 {actual[:12]}…)")
+    return provenance
 
 
 @dataclass(frozen=True)
@@ -170,6 +226,16 @@ def load_features(path, spec):
     kept = META_COLUMNS + radiomics + (embedding if spec.use_dl_embedding else [])
     counts = features_df['data_source'].value_counts().to_dict()
     print(f"  특징 CSV: {path}")
+    # 여기서는 실행 기록에 찍기만 한다. 내력이 깨졌다고 멀쩡한 CSV 로 도는 실행을 죽일 이유가 없다.
+    try:
+        provenance = read_provenance(path)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"    내력: 읽을 수 없음 — {error}")
+    else:
+        if provenance is None:
+            print("    내력: 없음 — 어느 데이터셋과 embedding 출처에서 나온 CSV 인지 이 실행 기록에 안 남는다")
+        else:
+            print(f"    내력: {provenance.get('base_dir')} · embedding 출처 {provenance.get('embedding_source')}")
     print(f"    development {counts.get('train', 0)}행 · test {counts.get('val', 0)}행 · "
           f"radiomics {len(radiomics)}개" + (f" + DL embedding {len(embedding)}개" if spec.use_dl_embedding
                                              else f" (DL embedding {len(embedding)}개는 이 갈래에서 뗀다)"))

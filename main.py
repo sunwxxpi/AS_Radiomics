@@ -130,7 +130,7 @@ def run_pipeline():
         if Config.ENABLE_DL_EMBEDDING and dl_model_paths:
             print("\n--- 4. DL Embedding 특징 추가 및 분석 (development OOF · test refit) ---")
             
-            combined_features_df = extractor.add_oof_dl_features_to_radiomics(radiomics_df, fold_assignment_path)
+            combined_features_df = extractor.add_dl_embedding_to_radiomics(radiomics_df, fold_assignment_path, 'oof')
             
             # 클래스 분포 확인
             if 'severity' in combined_features_df.columns:

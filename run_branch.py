@@ -18,9 +18,10 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import Config
 from data.preprocessor import DataPreprocessor
 from gated_models import run_gated_fusion_analysis
-from trainer.branches import (apply_branch_settings, branch_names, check_input_dimension, get_branch,
-                              load_features, load_fold_assignment, split_by_source)
 from trainer.development_cv import cross_validate, fold_metric_rows, select_classifier, summarize
+from trainer.branches import (apply_branch_settings, branch_names, check_input_dimension,
+                              default_features_path, get_branch, load_features, load_fold_assignment,
+                              split_by_source)
 from trainer.train import ModelTrainer
 from utils.data_splitter import DataSplitter
 from utils.ensemble import run_ensemble_for_fold
@@ -28,7 +29,6 @@ from utils.file_handler import FileHandler
 from utils.logger import close_logging, setup_logging
 from utils.plotter import ResultPlotter
 
-FEATURES_CSV_NAME = 'features.csv'
 SELECTION_CSV_NAME = 'classifier_selection.csv'
 SELECTION_SUMMARY_CSV_NAME = 'classifier_selection_summary.csv'
 
@@ -39,7 +39,7 @@ def parse_args():
                         help='radiomics: Radiomics-only, concat: Concatenation fusion, '
                              'gated: Gated fusion (MLP 와 Lasso-LR 두 행), ensemble: 확률 soft voting')
     parser.add_argument('--features', default=None,
-                        help=f'특징 CSV (기본: {Config.EXTRACTED_FEATURES_DIR}/<모드>/<데이터셋 이름>/{FEATURES_CSV_NAME})')
+                        help=f'특징 CSV (기본: {default_features_path(Config.CLASSIFICATION_MODE)})')
     parser.add_argument('--mode', default=Config.CLASSIFICATION_MODE,
                         choices=Config.get_available_classification_modes())
     parser.add_argument('--output-dir', default=None,
@@ -51,13 +51,10 @@ def parse_args():
     return parser.parse_args()
 
 
-def default_features_path(mode):
-    dataset_name = os.path.basename(os.path.normpath(Config.BASE_DIR))
-    return os.path.join(Config.EXTRACTED_FEATURES_DIR, mode, dataset_name, FEATURES_CSV_NAME)
+def default_dl_probs_path(name='refit.csv'):
+    return os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs', name)
 
 
-def default_dl_probs_path():
-    return os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs', 'refit.csv')
 
 
 def resolve_output_dir(branch, dataset_name):

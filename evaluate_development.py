@@ -22,10 +22,10 @@ from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
 from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
 from stats.metrics import CLASS_LABELS
-from trainer.branches import (apply_branch_settings, build_fold_splits, dl_columns, get_branch,
-                              load_features, load_fold_assignment)
 from trainer.development_cv import (FOLD_METRICS, FoldPrediction, cross_validate, fit_predict_fold,
                                     fold_metric_rows, select_classifier, summarize)
+from trainer.branches import (apply_branch_settings, build_fold_splits, default_features_path,
+                              dl_columns, get_branch, load_features, load_fold_assignment)
 from utils.logger import close_logging, setup_logging
 
 # 표에 오르는 이름과 확률 컬럼에 쓸 짧은 키. 순서가 곧 출력 순서다.
@@ -41,14 +41,13 @@ SINGLE_MODAL = ('Radiomics-only', 'Deep-learning-only')
 FUSION = ('Ensemble', 'Concatenation fusion', 'Gated fusion-MLP', 'Gated fusion-Lasso-LR')
 PROPOSED = 'Gated fusion-Lasso-LR'
 
-FEATURES_CSV_NAME = 'features.csv'
 DEVELOPMENT_PROBS_CSV_NAME = 'development.csv'
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description='development 322 안에서 여섯 후보를 견주는 계측기')
     parser.add_argument('--features', default=None,
-                        help=f'특징 CSV (기본: {Config.EXTRACTED_FEATURES_DIR}/<모드>/<데이터셋 이름>/{FEATURES_CSV_NAME})')
+                        help=f'특징 CSV (기본: {default_features_path(Config.CLASSIFICATION_MODE)})')
     parser.add_argument('--dl-probs', default=None,
                         help=f'DL 팔의 development 확률 CSV (기본: results/<writer>/probs/{DEVELOPMENT_PROBS_CSV_NAME})')
     parser.add_argument('--fold-assignment', default=None,
@@ -58,11 +57,6 @@ def parse_args():
     parser.add_argument('--output-dir', default=None,
                         help=f'기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/development_eval/<타임스탬프>')
     return parser.parse_args()
-
-
-def default_features_path(mode):
-    dataset_name = os.path.basename(os.path.normpath(Config.BASE_DIR))
-    return os.path.join(Config.EXTRACTED_FEATURES_DIR, mode, dataset_name, FEATURES_CSV_NAME)
 
 
 def default_dl_probs_path():

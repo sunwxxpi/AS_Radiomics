@@ -40,6 +40,11 @@ development 계측기의 DL-only 행이 이것이다.
 `--stage all` 에는 안 들어가고, fold 가중치가 하나라도 없으면 행이 모자란 CSV 를 쓰지 않고 멈춘다. 학습 쪽은 `--stage development` 를 받으면 시작 전에 멈춘다.
 
 `extract_features.py` 는 radiomics 와 DL 임베딩을 뽑아 CSV 로만 쓴다 — 분류기는 학습하지 않는다.
+`--embedding-source` 가 development 행의 임베딩 출처를 정한다(`oof` / `refit`).
+`--reuse-radiomics` 는 이미 뽑아 둔 CSV 의 radiomics 열을 그대로 써서 DL 부분만 다시 붙인다.
+**출처가 출력 디렉토리 이름에 붙는다** — `oof` 는 데이터셋 이름 그대로, 나머지는 그 뒤에 출처를 붙인다. 두 출처가 같은 자리를 겨누지 않게 하려는 것이다.
+정본 출처는 `Config.CANONICAL_EMBEDDING_SOURCE` 하나가 정하고 지금은 `refit` 이다 — `--embedding-source` 의 기본값이자 갈래 진입점들이 `--features` 없이 읽는 자리다.
+(`compare_feature_arms.py` 는 예외다. 두 마스크 팔의 radiomics 를 대조하는 것이라 출처와 무관하게 접미사 없는 디렉토리를 본다.)
 GT 마스크 팔처럼 자기 DL 학습이 없는 데이터셋도 `--base-dir` 로 넘길 수 있다.
 DL 가중치는 `Config.BASE_DIR` 이 정한 `{writer_comment}` 에 묶인 채라 데이터셋을 바꿔도 따라가지 않는다.
 특징 개수가 `RADIOMICS_FEATURE_COUNT` · `DL_EMBEDDING_DIM` 과 다르거나, 행 수가 영상 파일 수와 다르거나, `case_id` 가 겹치거나 결측이 있으면 CSV 를 쓰지 않는다.
@@ -77,8 +82,7 @@ C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 �
 | Gated fusion | True | True | False | fold 5개 + refit 가중치 + fold 배정 CSV |
 | Soft voting ensemble | True | False | True | 위에 더해 `dl_cls_test.py` 가 만든 `probs/refit.csv` |
 
-- DL 임베딩은 케이스마다 출처가 다르다. development 행은 그 행을 검증으로 뺀 fold 모델(OOF)로, test 행은 refit 모델로 뽑는다. 임베딩은 한 벌이다.
-  development 행에 그 행을 학습에 쓴 모델의 임베딩을 주면 융합 분류기가 test 에는 없을 과적합된 표현 위에서 학습된다.
+- **`main.py` 는 DL 임베딩을 `oof` 로 뽑아 정본과 좌표계가 다른 CSV 를 낸다** — development 행이 fold 모델 5개에서 나오기 때문이고, 표에 오르는 벌은 `refit` 이다.
   배정은 `weights/{writer_comment}/cls_fold_assignment.csv` 를 따르고, 산출물이 하나라도 없거나 배정과 어긋나는 케이스가 있으면 추출 전에 멈춘다.
   전부 없을 때도 갈래를 바꾸지 않는다. Radiomics 단독으로 돌릴 생각이면 `ENABLE_DL_EMBEDDING` 을 직접 내린다.
 - Gated 를 켜면 Ensemble 은 실행되지 않는다 — `main.py` 가 gated 분석 직후 반환한다.
@@ -205,6 +209,7 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `DATA_SPLIT_MODE` | `'fix'` | `'fix'`=디렉토리 기반, `'random'`=`TEST_SIZE_RATIO`(0.2) stratified |
 | `ENABLE_DL_EMBEDDING` | `False` | DL 임베딩 결합 여부. `USE_*` 를 쓰려면 직접 켜야 한다 |
 | `USE_GATED_FUSION` / `USE_ENSEMBLE` | `False` / `False` | 융합 방식 선택 |
+| `CANONICAL_EMBEDDING_SOURCE` | `'refit'` | 표에 오르는 특징 CSV 의 임베딩 출처. 읽는 쪽의 기본 경로와 `extract_features.py` 의 기본 출력 자리를 같이 정한다 |
 | `DL_MODEL_TYPE` | `'nnunet'` | `'nnunet'` \| `'custom'`(MONAI ResNet50) |
 | `DL_IMG_SIZE` | `(32, 384, 320)` | (D, H, W). nnUNet 사전학습 patch size. custom 은 `(56, 448, 448)` |
 | `DL_NUM_FOLDS` | `5` | DL cross-fitting fold 수. `dl_cls_train.py --fold` 기본값이고 다른 값을 주면 시작 전에 멈춘다 |
@@ -243,8 +248,9 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 └── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그
 
 extracted_features/{mode}/
-├── {dataset 이름}/features.csv                      # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
-├── {dataset 이름}/log.txt                           # 설정 요약, 건너뛴 케이스, 축퇴 마스크 팽창 기록
+├── {dataset 이름}[_{출처}]/features.csv              # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
+├── {dataset 이름}[_{출처}]/provenance.json           # 그 CSV 의 데이터셋 · 모드 · 임베딩 출처 · sha256
+├── {dataset 이름}[_{출처}]/log.txt                   # 설정 요약, 건너뛴 케이스, 축퇴 마스크 팽창 기록
 └── arm_comparison.csv                               # 두 팔 케이스별 대조
 
 `classification_runs/` 는 실행마다 새로 생기지만 `extracted_features/` 는 뒤 단계가 전부 입력으로 읽는다. 지우면 GPU 로 655건을 다시 뽑아야 한다.
