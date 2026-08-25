@@ -170,3 +170,31 @@ class GatedFusionClassifier(nn.Module):
         with torch.no_grad():
             fused_features = self.gated_fusion(radiomics_features, dl_features)
         return fused_features
+
+    def extract_penultimate_features(self, radiomics_features, dl_features):
+        """분류 헤드의 마지막 선형층 직전 표현.
+
+        `extract_fused_features` 가 내주는 것은 gate 를 막 통과한 입력일 뿐 은닉층을 안 지난 표현이다.
+
+        Returns:
+            torch.Tensor: [batch_size, hidden_dims[-1]]
+        """
+        # train 모드로 부르면 헤드의 BatchNorm running stat 이 이 호출만으로 갱신된다 — 특징 추출이 모델을 바꾸면 안 된다.
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.no_grad():
+                hidden = self.gated_fusion(radiomics_features, dl_features)
+                for layer in self.classifier[:-1]:
+                    hidden = layer(hidden)
+        finally:
+            self.train(was_training)
+        return hidden
+
+    def extract_stage2_features(self, radiomics_features, dl_features, source):
+        """stage 2 가 받을 표현. `source` 는 `'fused'` 또는 `'penultimate'` 다."""
+        if source == 'fused':
+            return self.extract_fused_features(radiomics_features, dl_features)
+        if source == 'penultimate':
+            return self.extract_penultimate_features(radiomics_features, dl_features)
+        raise ValueError(f"모르는 stage 2 입력: {source}")

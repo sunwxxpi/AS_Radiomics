@@ -60,7 +60,7 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
 | --- | --- | --- | --- | --- |
 | `radiomics` | radiomics 107 | `none` | development 5-fold 로 {LR, MLP1, MLP2} 중 선택 | fold 배정 CSV |
 | `concat` | radiomics + DL 427 | `none` | 같은 방식으로 선택 | fold 배정 CSV |
-| `gated` | fused 427 | `lasso` (stage 2) | LR 고정 | fold 배정 CSV |
+| `gated` | stage 2 입력은 `Config.GATED_STAGE2_INPUT` 이 정한다 | `Config.GATED_STAGE2_FEATURE_SELECTION` | LR 고정 | fold 배정 CSV |
 | `ensemble` | radiomics 107 + DL 확률 | `none` | radiomics 쪽만 선택 | 위에 더해 `probs/refit.csv` 와 `probs/development.csv` |
 
 - **분류기 선택은 development 5-fold macro-AUROC 최대**이고 동점이면 후보 리스트에서 앞선 것이다. 근거는 `classifier_selection.csv` 에 fold 별로 남는다.
@@ -69,6 +69,8 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
   **50:50 이 아니라 가중 평균이고, 가중치는 development 의 held-out 확률에서 macro-AUROC 가 가장 높은 것으로 고른다.**
   그래서 `probs/development.csv` 도 선행 조건이다 — test 확률로 고르면 그 뒤의 test 평가가 held-out 이 아니게 된다.
   고른 값은 `ensemble_weight.csv` 로 남는다. `Config.ENSEMBLE_RADIOMICS_WEIGHT` 에 값을 박으면 고르지 않고 그것을 쓴다.
+- **`gated` 의 stage 2 는 두 입력 중 하나를 받는다.** `fused` 는 gate 를 막 통과한 427 이고 `penultimate` 는 분류 헤드의 마지막 선형층 직전 표현이다.
+  기본값은 원고 명세 그대로인 `fused` + `lasso` 다. 계측기는 `--gated-stage2-input` · `--gated-stage2-selection` 으로 받는다.
 - 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
 
 `evaluate_development.py` 는 test 를 열지 않고 여섯 후보를 development 322 안에서만 견준다.
@@ -89,7 +91,7 @@ C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 �
   배정은 `weights/{writer_comment}/cls_fold_assignment.csv` 를 따르고, 산출물이 하나라도 없거나 배정과 어긋나는 케이스가 있으면 추출 전에 멈춘다.
   전부 없을 때도 갈래를 바꾸지 않는다. Radiomics 단독으로 돌릴 생각이면 `ENABLE_DL_EMBEDDING` 을 직접 내린다.
 - Gated 를 켜면 Ensemble 은 실행되지 않는다 — `main.py` 가 gated 분석 직후 반환한다.
-- Gated 는 two-stage 다. Stage 1 이 `GatedFusionLayer` + MLP 를 학습하고, Stage 2 가 fused feature(radiomics 107 + DL 320 = 427)로 sklearn 분류기를 학습한다.
+- Gated 는 two-stage 다. Stage 1 이 `GatedFusionLayer` + MLP 를 학습하고, Stage 2 가 그 표현 위에 sklearn 분류기를 학습한다.
   Stage 1 은 DL 팔과 같은 fold 배정으로 5-fold 를 돌아 조기 종료 epoch 만 정하고, 그 중앙값으로 development 322 전체를 다시 학습한다.
   test 추론과 fused feature 추출은 그 refit 모델 하나로 하므로 결과도 한 벌이다 — fold 하나를 고르면 그 모델만 development 의 4/5 를 본 채 표에 오른다.
   `model_validation_summary.csv` 한 표에 두 stage 결과가 섞여 있다 — `GatedMLP` 이 Stage 1 의 torch 헤드고, 나머지 행이 Stage 2 의 sklearn 분류기다.
@@ -213,6 +215,7 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `ENABLE_DL_EMBEDDING` | `False` | DL 임베딩 결합 여부. `USE_*` 를 쓰려면 직접 켜야 한다 |
 | `USE_GATED_FUSION` / `USE_ENSEMBLE` | `False` / `False` | 융합 방식 선택 |
 | `CANONICAL_EMBEDDING_SOURCE` | `'refit'` | 표에 오르는 특징 CSV 의 임베딩 출처. 읽는 쪽의 기본 경로와 `extract_features.py` 의 기본 출력 자리를 같이 정한다 |
+| `GATED_STAGE2_INPUT` / `GATED_STAGE2_FEATURE_SELECTION` | `'fused'` / `'lasso'` | gated stage 2 가 받는 표현과 그 위의 특징 선택. `'penultimate'` 는 분류 헤드 마지막 선형층 직전 |
 | `ENSEMBLE_RADIOMICS_WEIGHT` / `ENSEMBLE_WEIGHT_GRID_STEPS` | `None` / `21` | radiomics 확률의 가중치. `None` 이면 development held-out 확률에서 격자를 훑어 고른다 |
 | `DL_MODEL_TYPE` | `'nnunet'` | `'nnunet'` \| `'custom'`(MONAI ResNet50) |
 | `DL_IMG_SIZE` | `(32, 384, 320)` | (D, H, W). nnUNet 사전학습 patch size. custom 은 `(56, 448, 448)` |

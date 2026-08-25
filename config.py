@@ -32,6 +32,11 @@ class Config:
     USE_ENSEMBLE = False                 # Soft Voting Ensemble 사용 여부
     USE_GATED_FUSION = False             # True: Gated Fusion, False: 일반 Concat
 
+    # Gated fusion stage 2 가 무엇을 입력으로 받나.
+    # 'fused': gate 를 통과한 직후의 427, 'penultimate': 분류 헤드의 마지막 선형층 직전 표현
+    GATED_STAGE2_INPUT = 'fused'
+    GATED_STAGE2_FEATURE_SELECTION = 'lasso'
+
     # Ensemble 이 radiomics 확률에 주는 가중치 (DL 은 1 에서 뺀 값). None 이면 development held-out 확률에서 고른다.
     ENSEMBLE_RADIOMICS_WEIGHT = None
     # 가중치 후보. 끝점을 포함하므로 0 과 1 도 후보다 — 한쪽 팔만 쓰는 것이 제일 나으면 그렇게 나와야 한다.

@@ -21,6 +21,7 @@ DL_COLUMN_PREFIX = 'dl_embedding_feature_'
 DATA_SOURCES = ('train', 'val')
 PROVENANCE_JSON_NAME = 'provenance.json'
 FEATURES_CSV_NAME = 'features.csv'
+GATED_STAGE2_INPUTS = ('fused', 'penultimate')
 
 
 def features_dataset_name(base_dir=None, embedding_source=None):
@@ -82,7 +83,7 @@ class BranchSpec:
     `classifiers` 는 후보군이고 `select_classifier` 가 켜진 갈래만 development CV 로 그중 하나를 고른다.
     꺼진 갈래는 분류기가 구조로 정해져 있어 고를 것이 없다.
     `input_feature_count` 는 특징 선택을 걸지 않는 갈래에서 분류기가 실제로 받아야 하는 차원이다.
-    `lr_c` · `lr_class_weight` 는 갈래마다 다른 LR 정칙화를 정한다.
+    `stage2_input` 은 gated 갈래에서만 뜻이 있고, `lr_c` · `lr_class_weight` 는 갈래마다 다른 LR 정칙화를 정한다.
     """
 
     name: str
@@ -94,6 +95,7 @@ class BranchSpec:
     select_classifier: bool = True
     classifiers: tuple = ('LR', 'MLP1', 'MLP2')
     input_feature_count: int = field(default=None)
+    stage2_input: str = 'fused'
     lr_c: float = 1.0
     lr_class_weight: str = None
 
@@ -155,6 +157,18 @@ def get_branch(name):
         raise ValueError(f"모르는 갈래 {name} (가능: {', '.join(BRANCHES)})")
 
     spec = BRANCHES[name]
+    if spec.use_gated_fusion:
+        # stage 2 의 입력과 특징 선택은 실행마다 바꿔 재는 자리라 갈래 정의가 아니라 Config 가 정한다.
+        if Config.GATED_STAGE2_INPUT not in GATED_STAGE2_INPUTS:
+            raise ValueError(f"모르는 stage 2 입력 {Config.GATED_STAGE2_INPUT} (가능: {', '.join(GATED_STAGE2_INPUTS)})")
+        # 특징 선택기는 모르는 이름을 만나면 예외 대신 전 특징을 쓴다 — 여기서 안 막으면 오타 하나로 LASSO 가 조용히 꺼진 표가 나온다.
+        methods = Config.get_available_feature_methods()
+        if Config.GATED_STAGE2_FEATURE_SELECTION not in methods:
+            raise ValueError(f"모르는 stage 2 특징 선택 {Config.GATED_STAGE2_FEATURE_SELECTION} "
+                             f"(가능: {', '.join(methods)})")
+        return BranchSpec(**{**vars(spec),
+                             'feature_selection': Config.GATED_STAGE2_FEATURE_SELECTION,
+                             'stage2_input': Config.GATED_STAGE2_INPUT})
     if spec.input_feature_count is not None or spec.feature_selection != 'none':
         return spec
     # 개수 기준이 Config 에 있어 클래스 정의 시점에 박아 두면 Config 를 고쳐도 안 따라온다.

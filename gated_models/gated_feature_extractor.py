@@ -4,6 +4,9 @@ import torch
 from sklearn.preprocessing import StandardScaler
 from gated_models.gated_model import GatedFusionClassifier
 
+# 어느 자리에서 뽑은 표현인지 컬럼 이름에 남긴다 — 두 벌을 놓고 CSV 만 보고는 가릴 수 없다.
+FEATURE_COLUMN_PREFIX = {'fused': 'gated_fused_feature_', 'penultimate': 'gated_hidden_feature_'}
+
 
 class GatedFeatureExtractor:
     """학습된 Gated Fusion 모델로 fused features 추출
@@ -11,7 +14,8 @@ class GatedFeatureExtractor:
     전통적 ML 분류기 학습을 위한 특징 추출기
     """
 
-    def __init__(self, model_path, model_config, scaler_radiomics=None, scaler_dl=None, device=None):
+    def __init__(self, model_path, model_config, scaler_radiomics=None, scaler_dl=None, device=None,
+                 feature_source='fused'):
         """
         Args:
             model_path (str): 학습된 모델 체크포인트 경로
@@ -19,9 +23,14 @@ class GatedFeatureExtractor:
             scaler_radiomics (StandardScaler): Radiomics 정규화 스케일러
             scaler_dl (StandardScaler): DL 정규화 스케일러
             device (torch.device): 디바이스
+            feature_source (str): 'fused' 는 gate 통과 직후, 'penultimate' 는 분류 헤드 마지막 선형층 직전
         """
+        if feature_source not in FEATURE_COLUMN_PREFIX:
+            raise ValueError(f"모르는 stage 2 입력 {feature_source} (가능: {', '.join(FEATURE_COLUMN_PREFIX)})")
+
         self.model_path = model_path
         self.model_config = model_config
+        self.feature_source = feature_source
         self.scaler_radiomics = scaler_radiomics if scaler_radiomics else StandardScaler()
         self.scaler_dl = scaler_dl if scaler_dl else StandardScaler()
         self.device = device if device else torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -91,7 +100,8 @@ class GatedFeatureExtractor:
         fused_features = self.extract_features(X_radiomics_scaled, X_dl_scaled)
 
         # DataFrame 생성
-        fused_cols = [f'gated_fused_feature_{i+1}' for i in range(fused_features.shape[1])]
+        prefix = FEATURE_COLUMN_PREFIX[self.feature_source]
+        fused_cols = [f'{prefix}{i+1}' for i in range(fused_features.shape[1])]
         fused_df = pd.DataFrame(fused_features, columns=fused_cols, index=features_df.index)
 
         # Metadata 컬럼 추가 (case_id, severity, data_source)
@@ -110,12 +120,12 @@ class GatedFeatureExtractor:
             dl_features (np.ndarray): [N, dl_dim]
 
         Returns:
-            np.ndarray: [N, fusion_dim]
+            np.ndarray: [N, fusion_dim] 또는 penultimate 일 때 [N, hidden_dims[-1]]
         """
         radiomics_tensor = torch.FloatTensor(radiomics_features).to(self.device)
         dl_tensor = torch.FloatTensor(dl_features).to(self.device)
 
         with torch.no_grad():
-            fused = self.model.extract_fused_features(radiomics_tensor, dl_tensor)
+            fused = self.model.extract_stage2_features(radiomics_tensor, dl_tensor, self.feature_source)
 
         return fused.cpu().numpy()

@@ -220,8 +220,10 @@ def run_gated_fusion_analysis(combined_features_df, mode, output_dir, fold_of_ca
         model_path=gated_model_path,
         model_config=model_config,
         scaler_radiomics=gated_trainer.scaler_radiomics,
-        scaler_dl=gated_trainer.scaler_dl
+        scaler_dl=gated_trainer.scaler_dl,
+        feature_source=spec.stage2_input
     )
+    print(f"  [Gated Fusion] stage 2 입력: {spec.stage2_input} · 특징 선택 {spec.feature_selection}")
 
     fused_features_df = gated_extractor.extract_features_from_dataframe(
         combined_features_df,

@@ -22,8 +22,9 @@ from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
 from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
 from stats.metrics import CLASS_LABELS
-from trainer.branches import (apply_branch_settings, build_fold_splits, default_features_path,
-                              dl_columns, get_branch, load_features, load_fold_assignment)
+from trainer.branches import (GATED_STAGE2_INPUTS, apply_branch_settings, build_fold_splits,
+                              default_features_path, dl_columns, get_branch, load_features,
+                              load_fold_assignment)
 from trainer.development_cv import (FOLD_METRICS, FoldPrediction, align, blend_predictions,
                                     cross_validate, fit_predict_fold, fold_metric_rows,
                                     load_dl_predictions, pooled, select_classifier, summarize)
@@ -58,6 +59,11 @@ def parse_args():
                         choices=Config.get_available_classification_modes())
     parser.add_argument('--output-dir', default=None,
                         help=f'기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/development_eval/<타임스탬프>')
+    parser.add_argument('--gated-stage2-input', default=Config.GATED_STAGE2_INPUT, choices=list(GATED_STAGE2_INPUTS),
+                        help='fused: gate 통과 직후, penultimate: 분류 헤드 마지막 선형층 직전')
+    parser.add_argument('--gated-stage2-selection', default=Config.GATED_STAGE2_FEATURE_SELECTION,
+                        choices=Config.get_available_feature_methods(),
+                        help='gated stage 2 의 특징 선택')
     return parser.parse_args()
 
 
@@ -94,11 +100,11 @@ def weighted_ensemble(radiomics, dl, steps, pinned=None):
     return blend_predictions(radiomics, dl, weight_of_fold), weight_of_fold
 
 
-def gated_predictions(development_df, fold_of_case, output_dir):
-    """gated stage 1 을 fold 마다 학습해 GatedMLP 와 Lasso-LR 의 held-out 예측을 낸다.
+def gated_predictions(development_df, fold_of_case, output_dir, spec):
+    """gated stage 1 을 fold 마다 학습해 GatedMLP 와 stage 2 분류기의 held-out 예측을 낸다.
 
     조기 종료는 DL 팔과 같게 그 fold 의 held-out 을 검증으로 쓴다 — 여섯 갈래가 같은 조건이어야 fold 별 성적을 견줄 수 있다.
-    fold 마다 stage 2 의 fused feature 가 달라지므로 스케일러도 그 fold 의 train 으로 다시 맞춘 뒤 추출한다.
+    fold 마다 stage 2 의 입력이 달라지므로 스케일러도 그 fold 의 train 으로 다시 맞춘 뒤 추출한다.
     """
     gated_dir = os.path.join(output_dir, 'gated')
     os.makedirs(gated_dir, exist_ok=True)
@@ -116,7 +122,7 @@ def gated_predictions(development_df, fold_of_case, output_dir):
     splits = build_fold_splits(development_df, fold_of_case)
 
     mlp_predictions = []
-    lasso_lr_predictions = []
+    stage2_predictions = []
     for fold, (train_idx, val_idx) in splits:
         model_path = os.path.join(gated_dir, f'fold_{fold}_best_model.pth')
         if not os.path.exists(model_path):
@@ -146,16 +152,17 @@ def gated_predictions(development_df, fold_of_case, output_dir):
             model_path=model_path,
             model_config=trainer.model_config,
             scaler_radiomics=trainer.scaler_radiomics,
-            scaler_dl=trainer.scaler_dl
+            scaler_dl=trainer.scaler_dl,
+            feature_source=spec.stage2_input
         )
         fused_df = extractor.extract_features_from_dataframe(development_df, use_fitted_scaler=True)
         fused_df = fused_df.drop(columns=['data_source'], errors='ignore').set_index('case_id')
 
         stage2 = fit_predict_fold(fused_df.iloc[train_idx], fused_df.iloc[val_idx],
-                                  list(get_branch('gated').classifiers), fold)
-        lasso_lr_predictions.append(stage2['LR'])
+                                  list(spec.classifiers), fold)
+        stage2_predictions.append(stage2[spec.classifiers[0]])
 
-    return mlp_predictions, lasso_lr_predictions, fold_results
+    return mlp_predictions, stage2_predictions, fold_results
 
 
 def probability_rows(predictions_by_key, fold_of_case):
@@ -257,11 +264,13 @@ def run(args, output_dir):
                  ).to_csv(os.path.join(output_dir, 'ensemble_weights.csv'), index=False)
 
     print("\n=== Gated fusion ===")
-    apply_branch_settings(get_branch('gated'), args.mode)
-    mlp_predictions, lasso_lr_predictions, fold_results = gated_predictions(
-        development_df, fold_of_case, output_dir)
+    gated_spec = get_branch('gated')
+    apply_branch_settings(gated_spec, args.mode)
+    print(f"  stage 2 입력: {gated_spec.stage2_input} · 특징 선택 {gated_spec.feature_selection}")
+    mlp_predictions, stage2_predictions, fold_results = gated_predictions(
+        development_df, fold_of_case, output_dir, gated_spec)
     predictions_by_key['gated_mlp'] = mlp_predictions
-    predictions_by_key['gated_lasso_lr'] = lasso_lr_predictions
+    predictions_by_key['gated_lasso_lr'] = stage2_predictions
     pd.DataFrame(fold_results).to_csv(os.path.join(output_dir, 'gated_fold_best_epochs.csv'), index=False)
 
     label_of_key = dict(CANDIDATES)
@@ -294,6 +303,9 @@ def main():
     args = parse_args()
     args.features = args.features or default_features_path(args.mode)
     args.dl_probs = args.dl_probs or default_dl_probs_path()
+    # 갈래 설정을 읽기 전에 반영한다 — get_branch 가 이 두 값을 보고 gated 갈래를 만든다.
+    Config.GATED_STAGE2_INPUT = args.gated_stage2_input
+    Config.GATED_STAGE2_FEATURE_SELECTION = args.gated_stage2_selection
 
     if not os.path.exists(args.features):
         raise FileNotFoundError(f"특징 CSV 를 찾을 수 없다: {args.features} — extract_features.py 를 먼저 돌린다")
