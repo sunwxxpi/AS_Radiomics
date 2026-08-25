@@ -162,9 +162,11 @@ class Config:
     # ===============================
     
     # Logistic Regression 파라미터
+    # C 와 class_weight 는 갈래가 덮어쓴다. 여기 값은 갈래를 안 고르고 도는 진입점이 쓰는 기본값이다.
     LR_MAX_ITER = 2000            # 최대 반복 횟수
     LR_SOLVER = 'liblinear'       # 최적화 알고리즘
     LR_C = 1.0                    # 정규화 강도 역수
+    LR_CLASS_WEIGHT = None        # None 또는 'balanced'
     
     # MLP 파라미터 (MLP1 · MLP2 공용, 은닉층 구성만 다르다)
     # sklearn 은 조기 종료용 검증 분할을 가중치 초기화 뒤 난수 상태로 자르므로, 층 구성이 다르면 두 후보의 검증 행이 갈린다.

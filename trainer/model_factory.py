@@ -50,7 +50,8 @@ class ModelFactory:
             random_state=self.config.RANDOM_STATE,
             max_iter=self.config.LR_MAX_ITER,
             solver=self.config.LR_SOLVER,
-            C=self.config.LR_C
+            C=self.config.LR_C,
+            class_weight=self.config.LR_CLASS_WEIGHT
         )
     
     def _create_mlp1(self):

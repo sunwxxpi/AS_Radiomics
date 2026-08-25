@@ -82,6 +82,7 @@ class BranchSpec:
     `classifiers` 는 후보군이고 `select_classifier` 가 켜진 갈래만 development CV 로 그중 하나를 고른다.
     꺼진 갈래는 분류기가 구조로 정해져 있어 고를 것이 없다.
     `input_feature_count` 는 특징 선택을 걸지 않는 갈래에서 분류기가 실제로 받아야 하는 차원이다.
+    `lr_c` · `lr_class_weight` 는 갈래마다 다른 LR 정칙화를 정한다.
     """
 
     name: str
@@ -93,6 +94,8 @@ class BranchSpec:
     select_classifier: bool = True
     classifiers: tuple = ('LR', 'MLP1', 'MLP2')
     input_feature_count: int = field(default=None)
+    lr_c: float = 1.0
+    lr_class_weight: str = None
 
 
 def _radiomics_count():
@@ -117,6 +120,11 @@ BRANCHES = {
         use_dl_embedding=True,
         feature_selection='none',
         input_feature_count=None,
+        # 427차원에 학습 258행이라 기본 정칙화가 너무 약하다. 두 값은 test 조건을 흉내 낸 development 5-fold 로 고른 것이다.
+        # 1e-5~3e-4 구간이 0.871~0.872 로 평평해 fold 간 sd 0.023 안이다 — 구간 안의 어느 값인지는 이 계측으로 안 갈린다.
+        # `class_weight` 는 LR 만 받으므로 같은 갈래의 MLP 두 후보는 가중 없이 견준다.
+        lr_c=1e-4,
+        lr_class_weight='balanced',
     ),
     'gated': BranchSpec(
         name='gated',
@@ -165,6 +173,8 @@ def apply_branch_settings(spec, mode):
     Config.USE_GATED_FUSION = spec.use_gated_fusion
     Config.USE_ENSEMBLE = spec.use_ensemble
     Config.CLASSIFICATION_MODELS = list(spec.classifiers)
+    Config.LR_C = spec.lr_c
+    Config.LR_CLASS_WEIGHT = spec.lr_class_weight
 
 
 def dl_columns(features_df):
