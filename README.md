@@ -18,6 +18,7 @@ python evaluate_development.py                                     # development
 python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
 python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
 python train_gated_end_to_end.py --stage folds|refit|all           # 인코더까지 여는 gated fusion 학습 (--smoke-test 로 배선만 확인)
+python evaluate_end_to_end_stage2.py --fold-checkpoints <디렉토리>  # 그 fold 체크포인트 위에서 stage 2 입력·특징 선택·분류기를 고른다
 
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
@@ -104,11 +105,19 @@ gate 가 두 입력에 건 가중치 크기는 `gate_weight_norms.csv` 로 남�
 `--folds` 로 fold 를 나눠 돌릴 수 있고, 그때는 `--stage folds` 여야 한다 — `--stage all` 은 다섯 fold 의 중앙값으로 종료 epoch 을 정한다.
 `gated_fold_best_epochs.csv` 는 이번에 돌린 fold 만 갈아끼우고 나머지는 남긴다.
 **나눠 돌리는 실행에는 전부 같은 `--output-dir` 을 준다** — 기본 출력 자리가 실행마다 새 타임스탬프라 안 주면 앞 실행의 기록이 안 보인다.
-`--stage refit` 은 fold 가 다 있는지와 그 fold 들이 이번과 같은 설정으로 돌았는지를 같이 본다. 실행 로그는 `logs/<단계>_<타임스탬프>/log.txt` 로 따로 남는다.
+**학습을 시작하기 전에 그 자리에 이미 있는 기록이 이번 실행에 이어 붙을 수 있는 것인지 본다** — 다른 진입점이 같은 이름으로 낸 파일인지, 남을 fold 들이 이번 배정·이번 설정으로 돈 것인지.
+어긋나면 아무것도 쓰지 않고 멈춘다. `--stage refit` 은 fold 가 다 있는지와 그 fold 들이 이번과 같은 설정으로 돌았는지를 같이 본다.
+실행 로그는 `logs/<단계>_<타임스탬프>/log.txt` 로 따로 남는다.
 `--smoke-test` 는 몇 케이스짜리 가짜 데이터와 작은 인코더로 한 바퀴 돌려 배선만 본다 — 성적에는 뜻이 없다.
 `--stage` 기본값이 `folds` 라 refit 까지 보려면 `--stage all` 을 준다.
 **`--encoder-init dl` 의 fold k 가중치는 fold k 를 학습에 안 썼지만 어느 epoch 을 저장할지는 fold k 의 val loss 가 골랐다.**
 그래서 그 fold 의 조기 종료가 조금 낙관적이고, test 로 넘어가는 것은 fold 별 best epoch 의 중앙값 하나다.
+
+`evaluate_end_to_end_stage2.py` 는 그 fold 체크포인트 위에서 stage 2 를 다시 고른다 — 인코더가 같이 학습되면서 gate 에 들어가는 320차원 자체가 달라져 얼린 경로에서 고른 값이 안 넘어온다.
+fold k 체크포인트로 development 322행의 gate 통과 427 과 헤드 직전 128 을 한 번에 뽑고, 그 fold 의 held-out 행에서만 채점하므로 test 를 열지 않는다.
+**시작 전에 체크포인트의 내력을 본다** — fold 배정이 stage 1 때와 같은지, 특징 CSV 가 경로가 아니라 sha256 으로 같은 내용인지, fold 마다 그 `.pth` 가 정말 그 fold 의 것인지.
+마지막 것은 뽑아 둔 헤드 직전 표현에 마지막 선형층만 더 태워 stage 1 이 남긴 held-out 확률과 대조한다. 하나라도 어긋나면 시작하지 않는다.
+낸 CSV 는 전부 `stage2_` 로 시작해 `--output-dir` 을 체크포인트 디렉토리로 줘도 stage 1 의 기록을 안 덮는다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -294,11 +303,19 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 
 classification_runs/{dataset 이름}/gated_end_to_end/{타임스탬프}/                    # train_gated_end_to_end.py
 ├── fold_{N}_best_model.pth, refit_model.pth      # 인코더까지 담긴 체크포인트
-├── gated_fold_best_epochs.csv                    # fold 별 best epoch. refit 종료 epoch 을 이것의 중앙값으로 정한다
+├── gated_fold_best_epochs.csv                    # fold 별 best epoch 과 그 fold 를 돌린 설정. refit 종료 epoch 을 이것의 중앙값으로 정한다
+├── fold_metrics.csv                              # fold 별 held-out 세 지표. development_eval 의 여섯 갈래와 견주는 자리
+├── development_probabilities.csv                 # fold 별 held-out 확률. 체크포인트가 어느 fold 를 안 봤는지의 근거
 ├── gate_weight_norms.csv                         # gate 와 변환층이 두 입력에 건 입력 차원당 평균 |W|
 ├── test_cases_prediction_results.csv             # run_branch.py 와 같은 컬럼 규약
 ├── model_validation_summary.csv
 └── logs/{단계}_{타임스탬프}/log.txt                  # 실행마다 따로. fold 를 나눠 돌려도 앞선 로그가 안 지워진다
+
+classification_runs/{dataset 이름}/gated_stage2_eval/{타임스탬프}/                   # evaluate_end_to_end_stage2.py
+├── stage2_fold_metrics.csv, stage2_summary.csv   # (stage 2 입력 × 특징 선택 × 분류기) 후보의 fold 별 세 지표와 mean ± sd
+├── stage2_paired.csv                             # 1위 후보와의 fold 별 Δ. 순위가 식별된 것인지 보는 자리
+├── stage2_run_settings.csv                       # 이 계측이 읽은 체크포인트 · 특징 CSV · fold 배정과 그 sha256
+└── logs/{타임스탬프}/log.txt                        # 실행마다 따로. 같은 자리에 다시 돌려도 앞선 내력이 안 지워진다
 
 extracted_features/{mode}/
 ├── {dataset 이름}[_{출처}]/features.csv              # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
