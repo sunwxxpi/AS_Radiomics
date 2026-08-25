@@ -67,14 +67,21 @@ def fit_predict_fold(train_df, val_df, model_names, fold):
     return predictions
 
 
-def cross_validate(development_df, fold_of_case, model_names):
-    """fold 마다 학습·예측해 `{분류기 이름: [FoldPrediction, ...]}` 을 돌려준다."""
+def cross_validate(development_df, fold_of_case, model_names, frame_of_fold=None):
+    """fold 마다 학습·예측해 `{분류기 이름: [FoldPrediction, ...]}` 을 돌려준다.
+
+    `frame_of_fold(fold)` 를 주면 fold 마다 그것이 돌려준 프레임으로 학습한다 — fold 모델별 embedding 을 갈아끼우는 자리다.
+    분할은 `development_df` 로 한 번만 정하므로 돌려준 프레임의 `case_id` 순서가 그것과 같아야 한다.
+    """
     splits = build_fold_splits(development_df, fold_of_case)
-    indexed = development_df.set_index('case_id')
 
     predictions = {name: [] for name in model_names}
     for fold, (train_idx, val_idx) in splits:
         print(f"\n  === fold {fold}: train {len(train_idx)} / val {len(val_idx)} ===")
+        frame = development_df if frame_of_fold is None else frame_of_fold(fold)
+        if not np.array_equal(np.asarray(frame['case_id']), np.asarray(development_df['case_id'])):
+            raise RuntimeError(f"fold {fold} 의 프레임이 원래와 다른 case_id 순서다 — 분할 위치가 다른 행을 가리킨다")
+        indexed = frame.set_index('case_id')
         fold_predictions = fit_predict_fold(indexed.iloc[train_idx], indexed.iloc[val_idx], model_names, fold)
         for name, prediction in fold_predictions.items():
             predictions[name].append(prediction)

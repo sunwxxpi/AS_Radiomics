@@ -9,7 +9,7 @@ from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, confusion_matrix, classification_report
 from tqdm import tqdm
 from gated_models.gated_model import GatedFusionClassifier
-from trainer.branches import build_fold_splits
+from trainer.branches import build_fold_splits, select_folds
 
 
 def refit_end_epoch(best_epochs):
@@ -393,7 +393,7 @@ class GatedFusionTrainer:
         )
         return model.to(self.device)
 
-    def train_with_cv(self, features_df, fold_of_case):
+    def train_with_cv(self, features_df, fold_of_case, folds=None):
         """DL 팔이 남긴 fold 배정 그대로 교차검증 학습.
 
         분할을 자체로 다시 뽑으면 fold 번호가 DL 팔과 다른 케이스를 가리켜 갈래끼리 fold 별 성적을 견줄 수 없다.
@@ -401,11 +401,13 @@ class GatedFusionTrainer:
         Args:
             features_df (pd.DataFrame): development 행의 radiomics + DL features
             fold_of_case (dict): `case_id → fold` 배정. 이 프레임의 케이스가 전부 들어 있어야 한다
+            folds (list): 학습할 fold 번호. None 이면 전부. refit 종료 epoch 을 정할 때는 전부여야 한다
 
         Returns:
             list: fold 별 `best_epoch` 과 검증 성적
         """
-        splits = build_fold_splits(features_df, fold_of_case)
+        splits = select_folds(build_fold_splits(features_df, fold_of_case), folds)
+        total_folds = len(fold_of_case) and len(set(fold_of_case.values()))
 
         # 데이터 전처리
         data = self.prepare_data(features_df)
@@ -419,7 +421,7 @@ class GatedFusionTrainer:
             # 각 fold 시작 시 seed 재설정 (완전한 재현성)
             set_seed(42)
             self.logger.info(f"\n{'='*50}")
-            self.logger.info(f"Fold {fold_idx}/{len(splits)} 학습 시작 (train {len(train_idx)} / val {len(val_idx)})")
+            self.logger.info(f"Fold {fold_idx}/{total_folds} 학습 시작 (train {len(train_idx)} / val {len(val_idx)})")
             self.logger.info(f"{'='*50}")
 
             # Split data - 스케일러는 이 fold 의 train 이 정해진 뒤에 맞춘다

@@ -312,6 +312,21 @@ def build_fold_splits(development_df, fold_of_case):
             for fold in sorted(set(folds))]
 
 
+def select_folds(splits, folds):
+    """`build_fold_splits` 결과에서 고른 fold 만 남긴다. `folds` 가 None 이면 그대로.
+
+    배정에 없는 번호를 받으면 멈춘다 — 조용히 빈 목록을 돌려주면 학습이 아무것도 안 하고 정상 종료한다.
+    """
+    if folds is None:
+        return splits
+
+    wanted = set(folds)
+    unknown = sorted(wanted - {fold for fold, _ in splits})
+    if unknown:
+        raise ValueError(f"배정에 없는 fold {unknown} 을 학습하라고 받았다")
+    return [(fold, index) for fold, index in splits if fold in wanted]
+
+
 def split_by_source(features_df):
     """development(`train`) 와 test(`val`) 로 가른다."""
     development = features_df[features_df['data_source'] == 'train'].copy()

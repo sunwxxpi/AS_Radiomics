@@ -15,6 +15,8 @@ python compare_feature_arms.py                                     # 두 팔 특
 
 python run_branch.py --branch radiomics|concat|gated|ensemble      # 뽑아 둔 특징 CSV 로 갈래 하나를 학습·평가
 python evaluate_development.py                                     # development 322 안에서만 여섯 후보를 견주는 계측기
+python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
+python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
 
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
@@ -77,6 +79,16 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
 DL 학습과 **같은** 5-fold 로 갈라 fold 별 accuracy · macro-F1 · macro-AUROC 를 내고 C1(제안 모델이 세 지표 다 1위) · C2(융합 4개가 단일 모달 2개보다 macro-AUROC 높음)를 판정한다.
 `dl_cls_test.py --stage development` 가 만든 확률 CSV 가 DL-only 행이라 그것이 선행 조건이다.
 C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 않는다.
+`--embedding-banks` 를 주면 **test 조건을 흉내 낸 채로** 잰다.
+fold k 모델은 fold k 를 학습에서 뺐으므로, 그 모델로 development 322행을 다 뽑으면 fold k 행은 못 본 것이고 나머지는 외운 것이다.
+refit 임베딩을 쓸 때의 development/test 비대칭과 구조가 같다.
+`refit` 벌의 development 성적은 그 322행을 다 학습에 쓴 모델이 낸 것이라 그대로는 조절 근거가 못 된다 — 그 자리를 이 흉내가 대신한다.
+bank 는 `extract_embedding_banks.py` 가 만들고, npz 가 `case_id` 를 같이 담아 행 순서가 어긋나면 읽는 자리에서 멈춘다.
+npz 옆 내력이 그것을 뽑은 특징 CSV 의 sha256 을 담아, 행 이름과 차원은 맞는 채로 값만 낡은 bank 도 걸린다.
+영상은 `--base-dir` 이 정하고 특징 CSV 의 내력에 적힌 데이터셋과 다르면 멈춘다 — 두 마스크 팔의 케이스가 부분집합 관계라 어긋나도 "영상이 없다" 로는 안 걸린다.
+
+`check_embedding_source.py` 는 embedding 만으로 fold 번호를 맞히는 정확도를 낸다.
+좌표계가 한 벌이면 우연 수준(1/fold 수)이고 행마다 다른 fold 모델에서 나왔으면 1.0 에 붙는다. radiomics 를 같은 방식으로 재 대조군으로 둔다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -254,16 +266,20 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 ├── criteria.csv                                  # C1 · C2 판정
 ├── ensemble_weights.csv                          # fold 별로 고른 radiomics 가중치
 ├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
-└── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그
+└── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그. bank 를 주면 bank_{N}/ 아래로 갈린다
 
 extracted_features/{mode}/
 ├── {dataset 이름}[_{출처}]/features.csv              # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)
 ├── {dataset 이름}[_{출처}]/provenance.json           # 그 CSV 의 데이터셋 · 모드 · 임베딩 출처 · sha256
 ├── {dataset 이름}[_{출처}]/log.txt                   # 설정 요약, 건너뛴 케이스, 축퇴 마스크 팽창 기록
+├── {dataset 이름}[_{출처}]/embedding_banks/embedding_banks.npz  # fold 모델별 development 임베딩. 계측기의 --embedding-banks 입력
+├── {dataset 이름}[_{출처}]/embedding_banks/provenance.json      # 그 npz 의 데이터셋 · 특징 CSV sha256 · DL 가중치 · sha256
 └── arm_comparison.csv                               # 두 팔 케이스별 대조
+```
 
 `classification_runs/` 는 실행마다 새로 생기지만 `extracted_features/` 는 뒤 단계가 전부 입력으로 읽는다. 지우면 GPU 로 655건을 다시 뽑아야 한다.
 
+```
 DL_Classification/
 ├── weights/{writer_comment}/cls_fold_assignment.csv # development 322 의 patient_id → fold
 ├── weights/{writer_comment}/fold_best_epochs.csv   # fold 별 best epoch. refit 종료 epoch 의 근거
