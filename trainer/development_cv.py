@@ -122,6 +122,43 @@ def pooled(predictions):
     return case_ids[order], folds[order], y_true[order], y_proba[order]
 
 
+def check_fold_agreement(frame, fold_of_case, path):
+    """확률 CSV 한 벌의 케이스와 fold 가 배정과 같은지 본다.
+
+    fold 가 갈리면 그 fold 를 학습에 쓴 모델이 그 행을 채점하게 돼 성적이 1.0 에 붙고, 결과만 보고는 어느 쪽이 맞는지 못 가린다.
+    `fold` 열이 없는 CSV 는 케이스 집합까지만 본다.
+    """
+    duplicated = frame.loc[frame['case_id'].duplicated(), 'case_id'].tolist()
+    if duplicated:
+        raise ValueError(f"{path}: case_id 가 {len(duplicated)}건 겹친다: {duplicated[:5]}")
+
+    if set(frame['case_id']) != set(fold_of_case):
+        only_frame = sorted(set(frame['case_id']) - set(fold_of_case))
+        only_assignment = sorted(set(fold_of_case) - set(frame['case_id']))
+        raise ValueError(
+            f"{path}: fold 배정과 케이스가 다르다 (확률에만 {len(only_frame)}건 {only_frame[:5]}, "
+            f"배정에만 {len(only_assignment)}건 {only_assignment[:5]})"
+        )
+
+    if 'fold' in frame.columns:
+        recorded = dict(zip(frame['case_id'], frame['fold'].astype(int)))
+        moved = sorted(case_id for case_id, fold in recorded.items() if fold != fold_of_case[case_id])
+        if moved:
+            raise ValueError(f"{path}: fold 가 배정과 다른 케이스가 {len(moved)}건 있다: {moved[:5]}")
+
+
+def check_split_agreement(frame, fold_of_case, path):
+    """표에 든 fold 들이 이번 배정과 같은 분할 위의 것인지 본다. 그 fold 에 배정된 케이스가 다 있고 그것만 있어야 한다.
+
+    fold 를 나눠 돌리는 사이 배정이 바뀌면 케이스가 겹치거나(두 배 가중) 어느 fold 에도 안 들어간 채 사라지는데,
+    합친 표는 어느 쪽이든 행 수만 달라 보인다. 아직 안 돌린 fold 를 뺀 나머지에 걸어야 부분 실행에서도 뜻이 있다.
+    """
+    if frame.empty:
+        return
+    present = set(frame['fold'])
+    check_fold_agreement(frame, {case_id: fold for case_id, fold in fold_of_case.items() if fold in present}, path)
+
+
 def load_dl_predictions(path, fold_of_case):
     """DL 팔이 남긴 확률 CSV 를 fold 별 held-out 예측으로 가른다.
 
@@ -138,23 +175,7 @@ def load_dl_predictions(path, fold_of_case):
     if absent:
         raise ValueError(f"{path}: 필요한 컬럼이 없다: {absent}")
 
-    duplicated = frame.loc[frame['case_id'].duplicated(), 'case_id'].tolist()
-    if duplicated:
-        raise ValueError(f"{path}: case_id 가 {len(duplicated)}건 겹친다: {duplicated[:5]}")
-
-    if set(frame['case_id']) != set(fold_of_case):
-        only_probs = sorted(set(frame['case_id']) - set(fold_of_case))
-        only_assignment = sorted(set(fold_of_case) - set(frame['case_id']))
-        raise ValueError(
-            f"{path}: fold 배정과 케이스가 다르다 (확률에만 {len(only_probs)}건 {only_probs[:5]}, "
-            f"배정에만 {len(only_assignment)}건 {only_assignment[:5]})"
-        )
-
-    if 'fold' in frame.columns:
-        recorded = dict(zip(frame['case_id'], frame['fold'].astype(int)))
-        moved = sorted(case_id for case_id, fold in recorded.items() if fold != fold_of_case[case_id])
-        if moved:
-            raise ValueError(f"{path}: fold 가 배정과 다른 케이스가 {len(moved)}건 있다: {moved[:5]}")
+    check_fold_agreement(frame, fold_of_case, path)
 
     unknown = sorted(set(frame['true_label_str']) - set(CLASS_LABELS))
     if unknown:
@@ -203,12 +224,45 @@ def fold_metric_rows(name, predictions):
     return rows
 
 
+def check_complete_metrics(fold_rows):
+    """fold 별 지표에 빈 칸이 없는지 본다.
+
+    NaN 은 groupby 평균에서도 min·max 에서도 조용히 빠져, 한 fold 가 빈 후보가 남은 fold 의 평균으로 1위가 될 수 있다.
+    held-out fold 에 클래스가 하나라도 빠지면 macro-AUROC 이 그렇게 된다.
+    """
+    frame = pd.DataFrame(fold_rows)
+    blank = [(row['model'], row['fold'], metric) for _, row in frame.iterrows()
+             for metric in FOLD_METRICS if pd.isna(row[metric])]
+    if blank:
+        raise RuntimeError(f"fold 별 지표에 빈 칸이 있다: {blank[:5]}")
+
+
 def summarize(fold_rows):
-    """fold 별 행에서 후보마다 지표 mean ± sd 를 낸다."""
+    """fold 별 행에서 후보마다 지표 mean ± sd 를 낸다. 빈 칸이 하나라도 있으면 멈춘다."""
+    check_complete_metrics(fold_rows)
     frame = pd.DataFrame(fold_rows)
     grouped = frame.groupby('model', sort=False)[list(FOLD_METRICS)]
     summary = grouped.mean().add_suffix('_mean').join(grouped.std(ddof=1).add_suffix('_sd'))
     return summary.reset_index()
+
+
+def paired_delta_rows(fold_rows, metric='macro_auroc'):
+    """1위 후보와의 fold 별 Δ. 후보들이 같은 fold·같은 행을 공유하므로 짝지어 뺄 수 있다.
+
+    mean ± sd 만으로는 fold 사이 진폭에 후보 사이 차이가 묻혀, 순위가 식별된 것인지 아닌지를 못 본다.
+    """
+    check_complete_metrics(fold_rows)
+    frame = pd.DataFrame(fold_rows).pivot(index='fold', columns='model', values=metric)
+    best = frame.mean().idxmax()
+
+    rows = []
+    for model in frame.columns:
+        delta = frame[best] - frame[model]
+        rows.append({'model': model, 'versus': best, 'n_folds': int(delta.count()),
+                     f'{metric}_delta_mean': float(delta.mean()),
+                     f'{metric}_delta_sd': float(delta.std(ddof=1)),
+                     'folds_ahead_of_best': int((delta < 0).sum())})
+    return sorted(rows, key=lambda row: row[f'{metric}_delta_mean'])
 
 
 def select_classifier(fold_rows, candidates):
@@ -216,11 +270,8 @@ def select_classifier(fold_rows, candidates):
 
     후보마다 fold 수가 다르면 평균을 견줄 수 없으므로 멈춘다.
     """
+    check_complete_metrics(fold_rows)
     frame = pd.DataFrame(fold_rows)
-    # groupby 평균은 NaN 을 빼고 세므로, 한 fold 가 비면 그 후보만 4-fold 평균으로 겨루게 된다.
-    blank = [(row['model'], row['fold']) for _, row in frame[frame['macro_auroc'].isna()].iterrows()]
-    if blank:
-        raise RuntimeError(f"macro-AUROC 가 없는 fold 가 있어 후보를 고를 수 없다: {blank[:5]}")
 
     counts = frame.groupby('model')['fold'].count().to_dict()
     if len(set(counts.values())) != 1:

@@ -24,9 +24,19 @@ from gated_models.gated_model import GatedFusionClassifier
 from gated_models.gated_trainer import set_seed as set_torch_seed
 from stats.metrics import CLASS_LABELS
 from trainer.branches import build_fold_splits, radiomics_columns, select_folds
+from trainer.development_cv import FoldPrediction
 
 REFIT_TAG = 'refit'
 ENCODER_INITS = ('dl', 'coca')
+
+# 체크포인트 옆에 놓이는 이 둘이 체크포인트의 내력이다 — 어느 특징 CSV 로 학습했고 어느 fold 를 held-out 으로 뒀는지.
+# 그 체크포인트를 다시 읽는 쪽이 자기 입력을 여기에 견줘야 하므로 파일 이름과 컬럼 규약을 쓰는 쪽과 읽는 쪽이 같이 본다.
+FOLD_EPOCHS_CSV_NAME = 'gated_fold_best_epochs.csv'
+DEVELOPMENT_PROBS_CSV_NAME = 'development_probabilities.csv'
+
+MODEL_NAME = 'GatedEndToEnd'
+PROBABILITY_VALUE_COLUMNS = tuple(f'{MODEL_NAME}_proba_{label}' for label in CLASS_LABELS)
+PROBABILITY_COLUMNS = ('case_id', 'fold', 'true_label', *PROBABILITY_VALUE_COLUMNS)
 
 # 인코더가 같이 도는 것 말고는 얼린 stage 1 과 같은 구조·같은 조기 종료 규약이다.
 # backbone_lr_ratio 는 DL 팔이 쓰는 이름 그대로다 — 322건에 인코더를 통째로 여는 것이라 헤드보다 느리게 움직여야 한다.
@@ -342,6 +352,16 @@ class EndToEndGatedTrainer:
         name = 'refit_model.pth' if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'
         return os.path.join(self.output_dir, name)
 
+    def _predict_loader(self, model, loader, description):
+        """로더가 낸 순서 그대로의 확률. 부르는 쪽이 `shuffle=False` 로 만든 로더를 넘겨야 행이 맞는다."""
+        model.eval()
+        probabilities = []
+        with torch.no_grad():
+            for batch in tqdm(loader, desc=description, leave=False):
+                logits = model(batch['image'].to(self.device), batch['radiomics'].to(self.device))
+                probabilities.append(torch.softmax(logits, dim=1).cpu().numpy())
+        return np.concatenate(probabilities, axis=0)
+
     def check_wiring(self, data):
         """두 입력이 정말 분류 헤드까지 닿는지 한 배치로 본다.
 
@@ -364,7 +384,10 @@ class EndToEndGatedTrainer:
         return {name: float((logits - base).abs().max()) for name, logits in moved.items()}
 
     def train_fold(self, data, train_idx, val_idx, fold):
-        """fold 하나를 학습해 best epoch 을 정한다. `best_epoch` 은 1부터 센다."""
+        """fold 하나를 학습해 best epoch 과 그 체크포인트의 held-out 예측을 낸다. `best_epoch` 은 1부터 센다.
+
+        예측을 여기서 같이 내는 것은 조기 종료가 val loss 로만 고르기 때문이다 — 손실만으로는 이 학습이 DL 팔의 macro-AUROC 를 넘었는지 알 수 없다.
+        """
         self._seed_run()
         self.fit_scaler(data['X_radiomics'][train_idx], fold)
         train_loader = self._loader(data, train_idx, self.train_transform, shuffle=True)
@@ -399,6 +422,16 @@ class EndToEndGatedTrainer:
 
         if best['best_epoch'] is None:
             raise RuntimeError(f"fold {fold}: 검증이 한 번도 안 돌아 best epoch 이 없다")
+
+        # 마지막 epoch 의 가중치가 아니라 표에 오르는 그 체크포인트가 낸 확률이어야 한다.
+        model.load_state_dict(torch.load(self._checkpoint_path(fold),
+                                         map_location=self.device)['model_state_dict'])
+        best['prediction'] = FoldPrediction(
+            fold=fold,
+            case_ids=data['case_ids'][val_idx],
+            y_true=data['y'][val_idx],
+            y_proba=self._predict_loader(model, val_loader, f'fold {fold} held-out 추론')
+        )
         return best
 
     def train_with_cv(self, development_df, fold_of_case, folds=None):
@@ -441,12 +474,4 @@ class EndToEndGatedTrainer:
         loader = self._loader(data, np.arange(len(features_df)), self.test_transform, shuffle=False)
         model = self._build_model(data, REFIT_TAG, load_encoder=False)
         model.load_state_dict(torch.load(checkpoint_path, map_location=self.device)['model_state_dict'])
-        model.eval()
-
-        probabilities = []
-        with torch.no_grad():
-            for batch in tqdm(loader, desc='추론', leave=False):
-                logits = model(batch['image'].to(self.device), batch['radiomics'].to(self.device))
-                probabilities.append(torch.softmax(logits, dim=1).cpu().numpy())
-
-        return data['case_ids'], data['y'], np.concatenate(probabilities, axis=0)
+        return data['case_ids'], data['y'], self._predict_loader(model, loader, '추론')

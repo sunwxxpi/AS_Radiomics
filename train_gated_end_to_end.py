@@ -19,17 +19,18 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
-from gated_models.end_to_end import (END_TO_END_TRAIN_CONFIG, ENCODER_INITS, EndToEndGatedTrainer,
-                                     build_stub_encoder)
+from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_TRAIN_CONFIG, ENCODER_INITS,
+                                     FOLD_EPOCHS_CSV_NAME, MODEL_NAME, PROBABILITY_COLUMNS,
+                                     EndToEndGatedTrainer, build_stub_encoder)
 from gated_models.gated_trainer import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
-from trainer.branches import (default_features_path, get_branch, load_features, load_fold_assignment,
-                              split_by_source)
+from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
+                              load_fold_assignment, split_by_source)
+from trainer.development_cv import check_split_agreement, fold_metric_rows, summarize
 from utils.logger import close_logging, setup_logging
 
-MODEL_NAME = 'GatedEndToEnd'
-FOLD_EPOCHS_CSV_NAME = 'gated_fold_best_epochs.csv'
 GATE_NORMS_CSV_NAME = 'gate_weight_norms.csv'
+FOLD_METRICS_CSV_NAME = 'fold_metrics.csv'
 PREDICTIONS_CSV_NAME = 'test_cases_prediction_results.csv'
 SUMMARY_CSV_NAME = 'model_validation_summary.csv'
 
@@ -127,8 +128,15 @@ def write_smoke_fixture(root):
 
 def run_settings(args, trainer, encoder_init):
     """fold 기록 한 행마다 붙일 실행 설정. 이것이 없으면 다른 설정으로 돌린 fold 위에 refit 이 그냥 얹힌다."""
+    assignment_path = args.fold_assignment or Config.get_dl_fold_assignment_path()
     return {
         'features': os.path.abspath(args.features),
+        # 같은 경로가 다른 값으로 덮이므로 경로로는 같은 CSV 인지 못 가린다.
+        'features_sha256': file_sha256(args.features),
+        # 배정이 갈리면 fold 번호가 다른 행을 가리켜 중앙값도 refit 도 다른 분할 위의 것이 된다.
+        # DL 팔을 다시 5-fold 로 돌리면 같은 자리에 새 배정을 그냥 덮으므로 여기서도 경로만으로는 못 가린다.
+        'fold_assignment': os.path.abspath(assignment_path),
+        'fold_assignment_sha256': file_sha256(assignment_path),
         'encoder_init': encoder_init,
         'epochs': trainer.train_config['epochs'],
         'batch_size': trainer.train_config['batch_size'],
@@ -138,19 +146,51 @@ def run_settings(args, trainer, encoder_init):
     }
 
 
-def merge_fold_rows(path, rows, key):
+def merge_fold_rows(path, rows, key, check=None):
     """이번에 돌린 fold 만 갈아끼우고 나머지는 남긴다.
 
     통째로 덮어쓰면 fold 를 나눠 돌릴 때 앞선 fold 의 기록이 사라져 `--stage refit` 이 영영 못 돈다 — fold 하나가 GPU 로 몇 시간이다.
+    `check` 는 합친 표를 파일에 쓰기 전에 받는다. 쓴 뒤에 보면 못 쓸 파일이 이미 자리에 남아, 그 다음 단계가 그것을 읽고 그냥 돈다.
     """
     frame = pd.DataFrame(rows)
     if os.path.exists(path):
         kept = pd.read_csv(path)
         kept = kept[~kept[key].isin(frame[key])]
         frame = pd.concat([kept, frame], ignore_index=True)
-    frame = frame.sort_values(key).reset_index(drop=True)
+    # 안정 정렬이라야 부르는 쪽이 fold 안에서 맞춰 둔 행 순서가 남는다.
+    frame = frame.sort_values(key, kind='stable').reset_index(drop=True)
+    if check is not None:
+        check(frame)
     frame.to_csv(path, index=False)
     return frame
+
+
+def check_existing_records(output_dir, fold_of_case, folds, settings):
+    """이 자리에 이미 있는 기록이 이번 실행에 이어 붙을 수 있는 것인지 학습 전에 본다.
+
+    fold 를 나눠 돌리라고 앞선 기록을 남기는 자리라, 그것이 다른 진입점의 것이거나 다른 분할·다른 설정으로 돈 것이어도
+    합쳐 놓으면 파일은 멀쩡해 보인다. fold 하나가 GPU 로 몇 시간이라 다 돌린 뒤에 걸리면 늦다.
+    """
+    kept_folds = [] if folds is None else sorted(set(fold_of_case.values()) - set(folds))
+
+    probabilities_path = os.path.join(output_dir, DEVELOPMENT_PROBS_CSV_NAME)
+    if os.path.exists(probabilities_path):
+        frame = pd.read_csv(probabilities_path)
+        if list(frame.columns) != list(PROBABILITY_COLUMNS):
+            raise RuntimeError(f"{probabilities_path} 는 이 학습이 낸 파일이 아니다 (컬럼 {list(frame.columns)[:4]}…) — "
+                               f"--output-dir 을 새로 준다")
+        check_split_agreement(frame[frame['fold'].isin(kept_folds)], fold_of_case, probabilities_path)
+
+    metrics_path = os.path.join(output_dir, FOLD_METRICS_CSV_NAME)
+    if os.path.exists(metrics_path):
+        alien = sorted(set(pd.read_csv(metrics_path)['model']) - {MODEL_NAME})
+        if alien:
+            raise RuntimeError(f"{metrics_path} 에 다른 갈래의 기록이 있다: {alien} — --output-dir 을 새로 준다")
+
+    epochs_path = os.path.join(output_dir, FOLD_EPOCHS_CSV_NAME)
+    if os.path.exists(epochs_path) and kept_folds:
+        recorded = pd.read_csv(epochs_path)
+        check_recorded_settings(recorded[recorded['fold'].isin(kept_folds)], settings, epochs_path)
 
 
 def _same_setting(recorded, value):
@@ -194,6 +234,17 @@ def summarize_predictions(y_true, y_proba):
     }
 
 
+def probability_rows(predictions):
+    """held-out 확률을 케이스 한 행으로. 컬럼 규약은 development 계측기가 내는 것과 같아 갈래끼리 그대로 견줄 수 있다."""
+    rows = []
+    for prediction in predictions:
+        for index in np.argsort(prediction.case_ids):
+            rows.append(dict(zip(PROBABILITY_COLUMNS,
+                                 (prediction.case_ids[index], prediction.fold,
+                                  CLASS_LABELS[prediction.y_true[index]], *prediction.y_proba[index]))))
+    return rows
+
+
 def save_test_predictions(output_dir, case_ids, y_true, y_proba):
     frame = pd.DataFrame({
         'case_id': case_ids,
@@ -233,12 +284,29 @@ def run(args, output_dir):
     gate_norms_path = os.path.join(output_dir, GATE_NORMS_CSV_NAME)
 
     if args.stage in ('folds', 'all'):
+        check_existing_records(output_dir, fold_of_case, folds, settings)
         print("\n--- stage 1: fold 학습 ---")
         fold_results = trainer.train_with_cv(development_df, fold_of_case, folds)
         gate_rows = [{'model': f"fold {result['fold']}", **result.pop('gate')} for result in fold_results]
-        merge_fold_rows(fold_epochs_path, [{**result, **settings} for result in fold_results], 'fold')
+        predictions = [result.pop('prediction') for result in fold_results]
+
+        probabilities_path = os.path.join(output_dir, DEVELOPMENT_PROBS_CSV_NAME)
+        merge_fold_rows(probabilities_path, probability_rows(predictions), 'fold',
+                        check=lambda frame: check_split_agreement(frame, fold_of_case, probabilities_path))
+        metrics = merge_fold_rows(os.path.join(output_dir, FOLD_METRICS_CSV_NAME),
+                                  fold_metric_rows(MODEL_NAME, predictions), 'fold')
         merge_fold_rows(gate_norms_path, gate_rows, 'model')
+        # refit 을 여는 파일이라 나머지가 다 선 뒤에 쓴다 — 앞에서 멈춘 실행의 기록으로 refit 이 돌면 안 된다.
+        merge_fold_rows(fold_epochs_path, [{**result, **settings} for result in fold_results], 'fold')
         print(f"  fold 별 best epoch: {[result['best_epoch'] for result in fold_results]}")
+
+        print("\n--- held-out fold 성적 (mean ± sd) ---")
+        print(metrics.to_string(index=False))
+        print(summarize(metrics.to_dict('records')).to_string(index=False))
+        print("  조기 종료가 그 fold 를 검증으로 쓴 것까지 DL 팔과 같은 조건이다.")
+        if encoder_init == 'dl':
+            print("  다만 그 fold 의 held-out 라벨이 인코더 초기 가중치와 종료 epoch 을 양쪽 다 골랐다 — "
+                  "계측기의 여섯 갈래보다 이만큼 낙관적이다.")
 
     if args.stage in ('refit', 'all'):
         if not os.path.exists(fold_epochs_path):
