@@ -76,6 +76,25 @@ def default_dl_probs_path():
                         DEVELOPMENT_PROBS_CSV_NAME)
 
 
+def run_settings(args, gated_spec):
+    """이 실행이 무엇으로 돈 것인지 한 행으로. 요약 CSV 만 보면 갈래 이름이 설정을 설명하지 못한다."""
+    concat = get_branch('concat')
+    return pd.DataFrame([{
+        'features': args.features,
+        'embedding_banks': args.embedding_banks or '',
+        'dl_probs': args.dl_probs,
+        'fold_assignment': args.fold_assignment or '',
+        'mode': args.mode,
+        'gated_stage2_input': gated_spec.stage2_input,
+        'gated_stage2_feature_selection': gated_spec.feature_selection,
+        'concat_lr_c': concat.lr_c,
+        'concat_lr_class_weight': concat.lr_class_weight or '',
+        'ensemble_radiomics_weight': ('' if Config.ENSEMBLE_RADIOMICS_WEIGHT is None
+                                      else Config.ENSEMBLE_RADIOMICS_WEIGHT),
+        'ensemble_weight_grid_steps': Config.ENSEMBLE_WEIGHT_GRID_STEPS,
+    }])
+
+
 def weighted_ensemble(radiomics, dl, steps, pinned=None):
     """fold 마다 그 fold 의 학습 행에서 가중치를 골라 두 팔의 확률을 섞는다. `pinned` 을 주면 고르지 않고 그 값을 쓴다.
 
@@ -312,6 +331,7 @@ def run(args, output_dir):
 
     ordered_keys = {key: predictions_by_key[key] for key, _ in CANDIDATES}
     outputs = {
+        'run_settings.csv': run_settings(args, gated_spec),
         'fold_metrics.csv': fold_frame,
         'summary.csv': summary,
         'classifier_selection.csv': pd.DataFrame(selections),

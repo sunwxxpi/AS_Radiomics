@@ -76,9 +76,12 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
 - 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
 
 `evaluate_development.py` 는 test 를 열지 않고 여섯 후보를 development 322 안에서만 견준다.
-DL 학습과 **같은** 5-fold 로 갈라 fold 별 accuracy · macro-F1 · macro-AUROC 를 내고 C1(제안 모델이 세 지표 다 1위) · C2(융합 4개가 단일 모달 2개보다 macro-AUROC 높음)를 판정한다.
+DL 학습과 **같은** 5-fold 로 갈라 fold 별 accuracy · macro-F1 · macro-AUROC 를 낸다.
+C1(제안 모델이 세 지표 다 1위) · C2(융합 4개가 단일 모달 2개보다 macro-AUROC 높음)를 판정한다.
 `dl_cls_test.py --stage development` 가 만든 확률 CSV 가 DL-only 행이라 그것이 선행 조건이다.
 C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 않는다.
+`run_settings.csv` 에 이 실행이 무엇으로 돈 것인지 한 행으로 남는다 — 요약 CSV 의 갈래 이름만으로는 설정을 알 수 없다.
+
 `--embedding-banks` 를 주면 **test 조건을 흉내 낸 채로** 잰다.
 fold k 모델은 fold k 를 학습에서 뺐으므로, 그 모델로 development 322행을 다 뽑으면 fold k 행은 못 본 것이고 나머지는 외운 것이다.
 refit 임베딩을 쓸 때의 development/test 비대칭과 구조가 같다.
@@ -251,6 +254,7 @@ classification_runs/{dataset 이름}/{branch}/{타임스탬프}/                
 ├── log.txt                                       # 실행 로그
 ├── model_validation_summary.csv                  # 모델별 Accuracy / F1 / AUC / AP
 ├── test_cases_prediction_results.csv
+├── run_settings.csv                              # 이 실행의 특징 CSV · 정칙화 · stage 2 입력 · DL 확률 경로
 ├── classifier_selection{,_summary}.csv           # run_branch.py 의 radiomics·concat·ensemble. development fold 별 성적과 선택
 ├── ensemble_weight.csv                           # ensemble 전용. development 에서 고른 radiomics/DL 가중치
 ├── radiomics_features_{all,train,test}.csv       # Gated 는 gated_fused_features_*.csv
@@ -264,6 +268,7 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 ├── fold_metrics.csv, summary.csv                 # 여섯 후보 × fold 별 세 지표와 mean ± sd
 ├── classifier_selection.csv                      # radiomics·concat 후보의 fold 별 성적
 ├── criteria.csv                                  # C1 · C2 판정
+├── run_settings.csv                              # 이 실행의 특징 CSV · bank · stage 2 입력 · concat 정칙화
 ├── ensemble_weights.csv                          # fold 별로 고른 radiomics 가중치
 ├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
 └── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그. bank 를 주면 bank_{N}/ 아래로 갈린다

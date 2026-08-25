@@ -34,6 +34,7 @@ from utils.plotter import ResultPlotter
 SELECTION_CSV_NAME = 'classifier_selection.csv'
 SELECTION_SUMMARY_CSV_NAME = 'classifier_selection_summary.csv'
 ENSEMBLE_WEIGHT_CSV_NAME = 'ensemble_weight.csv'
+RUN_SETTINGS_CSV_NAME = 'run_settings.csv'
 
 
 def parse_args():
@@ -60,6 +61,22 @@ def default_dl_probs_path(name='refit.csv'):
     return os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs', name)
 
 
+def write_run_settings(args, spec, features_path, dl_probs_path, dl_development_probs_path, output_dir):
+    """이 실행이 무엇으로 돈 것인지 한 행으로. 갈래 이름은 정칙화도 stage 2 입력도 설명하지 않는다."""
+    pd.DataFrame([{
+        'branch': spec.name,
+        'features': features_path,
+        'mode': args.mode,
+        'fold_assignment': args.fold_assignment or '',
+        'feature_selection': spec.feature_selection,
+        'lr_c': spec.lr_c,
+        'lr_class_weight': spec.lr_class_weight or '',
+        'gated_stage2_input': spec.stage2_input if spec.use_gated_fusion else '',
+        'dl_probs': dl_probs_path if spec.use_ensemble else '',
+        'dl_development_probs': dl_development_probs_path if spec.use_ensemble else '',
+        'ensemble_radiomics_weight': ('' if Config.ENSEMBLE_RADIOMICS_WEIGHT is None
+                                      else Config.ENSEMBLE_RADIOMICS_WEIGHT),
+    }]).to_csv(os.path.join(output_dir, RUN_SETTINGS_CSV_NAME), index=False)
 
 
 def resolve_output_dir(branch, dataset_name):
@@ -199,6 +216,7 @@ def main():
         print(f"  갈래: {spec.name} ({spec.label})")
         print(f"  출력: {output_dir}")
 
+        write_run_settings(args, spec, features_path, dl_probs_path, dl_development_probs_path, output_dir)
         features_df = load_features(features_path, spec)
         development_df, _ = split_by_source(features_df)
         fold_of_case = load_fold_assignment(args.fold_assignment)
