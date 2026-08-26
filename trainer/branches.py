@@ -21,7 +21,7 @@ DL_COLUMN_PREFIX = 'dl_embedding_feature_'
 DATA_SOURCES = ('train', 'val')
 PROVENANCE_JSON_NAME = 'provenance.json'
 FEATURES_CSV_NAME = 'features.csv'
-GATED_STAGE2_INPUTS = ('fused', 'penultimate')
+GATED_STAGE2_INPUTS = ('fused', 'penultimate', 'hidden1', 'penultimate_radiomics')
 
 
 def features_dataset_name(base_dir=None, embedding_source=None):

@@ -40,16 +40,17 @@ def _check_class_order(label_encoder, model):
         raise RuntimeError(f"분류기가 학습한 클래스가 {list(model.classes_)} 다 (기대 {list(range(N_CLASSES))})")
 
 
-def fit_predict_fold(train_df, val_df, model_names, fold):
+def fit_predict_fold(train_df, val_df, model_names, fold, models=None):
     """fold 하나를 학습·예측해 `{분류기 이름: FoldPrediction}` 을 돌려준다.
 
     두 프레임은 `case_id` 를 인덱스로 갖고 `severity` 를 담고 있어야 한다.
     전처리(결측 대체·스케일링·특징 선택)는 `train_df` 로만 맞추고, 특징 선택 방법은 `Config.FEATURE_SELECTION_METHOD` 를 따른다.
+    `models` 를 주면 그 분류기를 그대로 쓴다 — 후보마다 하이퍼파라미터가 다른 훑기는 `ModelFactory` 의 전역 설정으로 표현할 수 없다.
     """
     preprocessor = DataPreprocessor(Config)
     processed = preprocessor.prepare_data(train_df, val_df)
 
-    models = ModelFactory(Config).create_models(model_names)
+    models = dict(models) if models is not None else ModelFactory(Config).create_models(model_names)
     absent = [name for name in model_names if name not in models]
     if absent:
         raise RuntimeError(f"분류기를 만들 수 없다: {absent}")

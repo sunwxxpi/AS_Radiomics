@@ -1,6 +1,9 @@
 import torch
 import torch.nn as nn
 
+# 분류 헤드의 은닉 블록 하나가 Linear · BatchNorm · ReLU · Dropout 넷이다.
+HEAD_BLOCK_LAYERS = 4
+
 
 class GatedFusionLayer(nn.Module):
     """Gated Mechanism을 통한 Radiomics와 DL feature의 adaptive fusion
@@ -171,6 +174,22 @@ class GatedFusionClassifier(nn.Module):
             fused_features = self.gated_fusion(radiomics_features, dl_features)
         return fused_features
 
+    def _forward_head(self, radiomics_features, dl_features, layers):
+        """gate 를 지난 표현을 분류 헤드의 `layers` 까지만 통과시킨다.
+
+        train 모드로 부르면 헤드의 BatchNorm running stat 이 이 호출만으로 갱신된다 — 특징 추출이 모델을 바꾸면 안 된다.
+        """
+        was_training = self.training
+        self.eval()
+        try:
+            with torch.no_grad():
+                hidden = self.gated_fusion(radiomics_features, dl_features)
+                for layer in layers:
+                    hidden = layer(hidden)
+        finally:
+            self.train(was_training)
+        return hidden
+
     def extract_penultimate_features(self, radiomics_features, dl_features):
         """분류 헤드의 마지막 선형층 직전 표현.
 
@@ -179,22 +198,33 @@ class GatedFusionClassifier(nn.Module):
         Returns:
             torch.Tensor: [batch_size, hidden_dims[-1]]
         """
-        # train 모드로 부르면 헤드의 BatchNorm running stat 이 이 호출만으로 갱신된다 — 특징 추출이 모델을 바꾸면 안 된다.
-        was_training = self.training
-        self.eval()
-        try:
-            with torch.no_grad():
-                hidden = self.gated_fusion(radiomics_features, dl_features)
-                for layer in self.classifier[:-1]:
-                    hidden = layer(hidden)
-        finally:
-            self.train(was_training)
-        return hidden
+        return self._forward_head(radiomics_features, dl_features, self.classifier[:-1])
+
+    def extract_hidden_features(self, radiomics_features, dl_features, block=1):
+        """헤드의 `block` 번째 은닉 블록까지만 지난 표현. `block` 은 1부터 센다.
+
+        Returns:
+            torch.Tensor: [batch_size, hidden_dims[block - 1]]
+        """
+        layers = self.classifier[:block * HEAD_BLOCK_LAYERS]
+        if len(layers) != block * HEAD_BLOCK_LAYERS:
+            raise ValueError(f"헤드의 은닉 블록이 {len(self.classifier) // HEAD_BLOCK_LAYERS}개뿐이라 "
+                             f"{block}번째를 못 뽑는다")
+        return self._forward_head(radiomics_features, dl_features, layers)
 
     def extract_stage2_features(self, radiomics_features, dl_features, source):
-        """stage 2 가 받을 표현. `source` 는 `'fused'` 또는 `'penultimate'` 다."""
+        """stage 2 가 받을 표현.
+
+        `'penultimate_radiomics'` 는 헤드가 427 → 256 → 128 로 누르는 동안 깎인 radiomics 를 다시 붙인 것이라,
+        stage 2 가 헤드의 마지막 선형층이 못 쓰는 것을 쥔다.
+        """
         if source == 'fused':
             return self.extract_fused_features(radiomics_features, dl_features)
         if source == 'penultimate':
             return self.extract_penultimate_features(radiomics_features, dl_features)
+        if source == 'hidden1':
+            return self.extract_hidden_features(radiomics_features, dl_features, block=1)
+        if source == 'penultimate_radiomics':
+            return torch.cat([self.extract_penultimate_features(radiomics_features, dl_features),
+                              radiomics_features], dim=1)
         raise ValueError(f"모르는 stage 2 입력: {source}")

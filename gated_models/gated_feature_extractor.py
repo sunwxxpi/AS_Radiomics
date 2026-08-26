@@ -5,7 +5,12 @@ from sklearn.preprocessing import StandardScaler
 from gated_models.gated_model import GatedFusionClassifier
 
 # 어느 자리에서 뽑은 표현인지 컬럼 이름에 남긴다 — 두 벌을 놓고 CSV 만 보고는 가릴 수 없다.
-FEATURE_COLUMN_PREFIX = {'fused': 'gated_fused_feature_', 'penultimate': 'gated_hidden_feature_'}
+FEATURE_COLUMN_PREFIX = {
+    'fused': 'gated_fused_feature_',
+    'penultimate': 'gated_hidden_feature_',
+    'hidden1': 'gated_hidden1_feature_',
+    'penultimate_radiomics': 'gated_hidden_radiomics_feature_',
+}
 
 
 class GatedFeatureExtractor:
@@ -23,7 +28,8 @@ class GatedFeatureExtractor:
             scaler_radiomics (StandardScaler): Radiomics 정규화 스케일러
             scaler_dl (StandardScaler): DL 정규화 스케일러
             device (torch.device): 디바이스
-            feature_source (str): 'fused' 는 gate 통과 직후, 'penultimate' 는 분류 헤드 마지막 선형층 직전
+            feature_source (str): 'fused' 는 gate 통과 직후, 'penultimate' 는 분류 헤드 마지막 선형층 직전,
+                'hidden1' 은 첫 은닉 블록 직후, 'penultimate_radiomics' 는 'penultimate' 에 radiomics 를 다시 붙인 것
         """
         if feature_source not in FEATURE_COLUMN_PREFIX:
             raise ValueError(f"모르는 stage 2 입력 {feature_source} (가능: {', '.join(FEATURE_COLUMN_PREFIX)})")

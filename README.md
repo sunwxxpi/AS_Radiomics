@@ -18,7 +18,8 @@ python evaluate_development.py                                     # development
 python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
 python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
 python train_gated_end_to_end.py --stage folds|refit|all           # 인코더까지 여는 gated fusion 학습 (--smoke-test 로 배선만 확인)
-python evaluate_end_to_end_stage2.py --fold-checkpoints <디렉토리>  # 그 fold 체크포인트 위에서 stage 2 입력·특징 선택·분류기를 고른다
+python extract_stage2_banks.py --fold-checkpoints <디렉토리>        # 그 fold 체크포인트별 stage 2 표현. GPU 를 쓰는 유일한 단계다
+python evaluate_end_to_end_stage2.py --banks <npz>                 # 그 표현 위에서 stage 2 입력·특징 선택·분류기를 고른다
 
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
@@ -73,7 +74,8 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
   **50:50 이 아니라 가중 평균이고, 가중치는 development 의 held-out 확률에서 macro-AUROC 가 가장 높은 것으로 고른다.**
   그래서 `probs/development.csv` 도 선행 조건이다 — test 확률로 고르면 그 뒤의 test 평가가 held-out 이 아니게 된다.
   고른 값은 `ensemble_weight.csv` 로 남는다. `Config.ENSEMBLE_RADIOMICS_WEIGHT` 에 값을 박으면 고르지 않고 그것을 쓴다.
-- **`gated` 의 stage 2 는 두 입력 중 하나를 받는다.** `fused` 는 gate 를 막 통과한 427 이고 `penultimate` 는 분류 헤드의 마지막 선형층 직전 표현이다.
+- **`gated` 의 stage 2 는 네 입력 중 하나를 받는다.** `fused` 는 gate 를 막 통과한 427, `penultimate` 는 분류 헤드의 마지막 선형층 직전 128,
+  `hidden1` 은 헤드의 첫 은닉 블록 직후 256, `penultimate_radiomics` 는 그 128 에 radiomics 107 을 다시 붙인 235 다.
   기본값은 원고 명세 그대로인 `fused` + `lasso` 다. 계측기는 `--gated-stage2-input` · `--gated-stage2-selection` 으로 받는다.
 - 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
 
@@ -111,10 +113,23 @@ gate 가 두 입력에 건 가중치 크기는 `gate_weight_norms.csv` 로 남�
 **`--encoder-init dl` 의 fold k 가중치는 fold k 를 학습에 안 썼지만 어느 epoch 을 저장할지는 fold k 의 val loss 가 골랐다.**
 그래서 그 fold 의 조기 종료가 조금 낙관적이고, test 로 넘어가는 것은 fold 별 best epoch 의 중앙값 하나다.
 
-`evaluate_end_to_end_stage2.py` 는 그 fold 체크포인트 위에서 stage 2 를 다시 고른다 — 인코더가 같이 학습되면서 gate 에 들어가는 320차원 자체가 달라져 얼린 경로에서 고른 값이 안 넘어온다.
-fold k 체크포인트로 development 322행의 gate 통과 427 과 헤드 직전 128 을 한 번에 뽑고, 그 fold 의 held-out 행에서만 채점하므로 test 를 열지 않는다.
+`extract_stage2_banks.py` 는 fold k 체크포인트로 development 322행의 stage 2 표현 네 벌을 한 번에 뽑아 npz 로 낸다.
+후보가 수백이라 훑을 때마다 표현을 다시 뽑으면 GPU 가 훑기마다 다시 드는데, 이 단계를 떼어 두면 GPU 는 한 번만 돈다 (fold 5개에 5분 남짓).
+헤드의 마지막 선형층 가중치도 같이 담는다 — stage 2 를 그 가중치 쪽으로 수축시키는 후보는 표현만으로는 못 선다.
 **시작 전에 체크포인트의 내력을 본다** — fold 배정이 stage 1 때와 같은지, 특징 CSV 가 경로가 아니라 sha256 으로 같은 내용인지, fold 마다 그 `.pth` 가 정말 그 fold 의 것인지.
-마지막 것은 뽑아 둔 헤드 직전 표현에 마지막 선형층만 더 태워 stage 1 이 남긴 held-out 확률과 대조한다. 하나라도 어긋나면 시작하지 않는다.
+마지막 것은 뽑은 헤드 직전 표현에 마지막 선형층만 더 태워 stage 1 이 남긴 held-out 확률과 대조한다. 하나라도 어긋나면 시작하지 않는다.
+
+`evaluate_end_to_end_stage2.py` 는 그 표현 위에서 stage 2 를 다시 고른다.
+인코더가 같이 학습되면서 gate 에 들어가는 320차원 자체가 달라져 얼린 경로에서 고른 값이 안 넘어온다.
+fold k 행은 그 체크포인트가 못 본 행이라 성적이 held-out 이고, test 는 열지 않는다.
+격자는 표현 모드 2 × stage 2 입력 4 × 특징 선택 6 × 분류기다. 분류기는 LR 이 `C` 6개 × `class_weight` 2개, 거기에 MLP1 과 헤드로 수축시키는 후보가 붙는다.
+표현 모드 `within` 은 평가 fold 체크포인트 하나로 전 행을 채우고, `oof` 는 행마다 그 행을 안 본 체크포인트로 채워 stage 2 학습 행의 암기를 없앤다.
+**`oof` 는 출처가 5벌이라 좌표계가 갈릴 수 있어, 후보를 돌리기 전에 표현만으로 체크포인트 번호를 맞혀 본다.**
+우연 수준(1/fold 수)이면 한 벌이고 1.0 에 붙으면 갈린 것이다.
+헤드로 수축시키는 후보는 헤드의 마지막 선형층이 받는 표현(`penultimate`·`penultimate_radiomics`)에 특징 선택 없이만 걸린다.
+열을 떨어뜨리면 헤드의 계수가 다른 열을 가리킨다. 정칙화를 세게 걸수록 헤드에 수렴하므로 그 후보는 구조적으로 헤드 아래로 안 내려간다.
+**stage 1 헤드 자신이 같은 표에 한 행으로 오른다.** stage 2 는 그 헤드가 낸 표현을 받으므로 헤드를 못 넘으면 두 단계 구조에서 얻은 것이 없다.
+후보 최댓값은 후보를 늘릴수록 커지므로 후보 수·후보 평균과의 거리·현재 명세의 등수를 `stage2_optimism.csv` 로 같이 남긴다.
 낸 CSV 는 전부 `stage2_` 로 시작해 `--output-dir` 을 체크포인트 디렉토리로 줘도 stage 1 의 기록을 안 덮는다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
@@ -256,7 +271,7 @@ DL 학습/평가는 `DL_Classification/dl_cls_config.py` 의 argparse 를 쓰지
 | `ENABLE_DL_EMBEDDING` | `False` | DL 임베딩 결합 여부. `USE_*` 를 쓰려면 직접 켜야 한다 |
 | `USE_GATED_FUSION` / `USE_ENSEMBLE` | `False` / `False` | 융합 방식 선택 |
 | `CANONICAL_EMBEDDING_SOURCE` | `'refit'` | 표에 오르는 특징 CSV 의 임베딩 출처. 읽는 쪽의 기본 경로와 `extract_features.py` 의 기본 출력 자리를 같이 정한다 |
-| `GATED_STAGE2_INPUT` / `GATED_STAGE2_FEATURE_SELECTION` | `'fused'` / `'lasso'` | gated stage 2 가 받는 표현과 그 위의 특징 선택. `'penultimate'` 는 분류 헤드 마지막 선형층 직전 |
+| `GATED_STAGE2_INPUT` / `GATED_STAGE2_FEATURE_SELECTION` | `'fused'` / `'lasso'` | gated stage 2 가 받는 표현과 그 위의 특징 선택. `'fused'`/`'penultimate'`/`'hidden1'`/`'penultimate_radiomics'` |
 | `ENSEMBLE_RADIOMICS_WEIGHT` / `ENSEMBLE_WEIGHT_GRID_STEPS` | `None` / `21` | radiomics 확률의 가중치. `None` 이면 development held-out 확률에서 격자를 훑어 고른다 |
 | `DL_MODEL_TYPE` | `'nnunet'` | `'nnunet'` \| `'custom'`(MONAI ResNet50) |
 | `DL_IMG_SIZE` | `(32, 384, 320)` | (D, H, W). nnUNet 사전학습 patch size. custom 은 `(56, 448, 448)` |
@@ -307,12 +322,18 @@ classification_runs/{dataset 이름}/gated_end_to_end/{타임스탬프}/        
 ├── gate_weight_norms.csv                         # gate 와 변환층이 두 입력에 건 입력 차원당 평균 |W|
 ├── test_cases_prediction_results.csv             # run_branch.py 와 같은 컬럼 규약
 ├── model_validation_summary.csv
+├── stage2_banks/stage2_banks.npz                 # fold 체크포인트별 development 표현 네 벌과 헤드의 마지막 선형층
+├── stage2_banks/provenance.json                  # 그 npz 의 체크포인트 · 특징 CSV sha256 · fold 배정 sha256 · sha256
 └── logs/{단계}_{타임스탬프}/log.txt                  # 실행마다 따로. fold 를 나눠 돌려도 앞선 로그가 안 지워진다
 
 classification_runs/{dataset 이름}/gated_stage2_eval/{타임스탬프}/                   # evaluate_end_to_end_stage2.py
-├── stage2_fold_metrics.csv, stage2_summary.csv   # (stage 2 입력 × 특징 선택 × 분류기) 후보의 fold 별 세 지표와 mean ± sd
+├── stage2_fold_metrics.csv, stage2_summary.csv   # 후보와 stage 1 헤드의 fold 별 세 지표와 mean ± sd
+├── stage2_candidates.csv                         # 후보 이름을 표현 모드 · 입력 · 특징 선택 · 분류기로 푼 표
+├── stage2_axis_means.csv                         # 축마다 그 값을 고른 후보들의 macro-AUROC 평균과 최댓값
+├── stage2_optimism.csv                           # 후보 수 · 후보 평균과 최댓값의 거리 · 현재 명세의 등수 · 헤드를 넘은 후보 수
+├── stage2_coordinate_check.csv                   # 표현만으로 체크포인트 번호를 맞히는 정확도. oof 표현의 좌표계가 한 벌인지
 ├── stage2_paired.csv                             # 1위 후보와의 fold 별 Δ. 순위가 식별된 것인지 보는 자리
-├── stage2_run_settings.csv                       # 이 계측이 읽은 체크포인트 · 특징 CSV · fold 배정과 그 sha256
+├── stage2_run_settings.csv                       # 이 계측이 읽은 bank · 특징 CSV · fold 배정과 그 sha256, 격자와 후보 수
 └── logs/{타임스탬프}/log.txt                        # 실행마다 따로. 같은 자리에 다시 돌려도 앞선 내력이 안 지워진다
 
 extracted_features/{mode}/
