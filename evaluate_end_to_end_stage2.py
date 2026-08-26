@@ -19,7 +19,6 @@ from sklearn.preprocessing import StandardScaler
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from check_embedding_source import fold_predictability
 from config import Config
 from gated_models.end_to_end import PROBABILITY_VALUE_COLUMNS
 from gated_models.head_anchored import HeadAnchoredLogisticRegression, scale_anchor
@@ -34,6 +33,7 @@ from trainer.development_cv import (FoldPrediction, fit_predict_fold, fold_metri
                                     summarize)
 from trainer.embedding_banks import read_provenance
 from trainer.model_factory import ModelFactory
+from trainer.representation_probe import fold_predictability
 from utils.logger import close_logging, setup_logging
 
 # 원고 명세는 LR 이지만 stage 2 분류기는 제안 모델이 오르는 길이면 고칠 수 있는 자리다.

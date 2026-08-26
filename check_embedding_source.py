@@ -11,19 +11,14 @@ import sys
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import cross_val_score
-from sklearn.pipeline import make_pipeline
-from sklearn.preprocessing import StandardScaler
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
-from stats.metrics import CLASS_LABELS, metrics_from_predictions
+from stats.metrics import CLASS_LABELS
 from trainer.branches import (build_fold_splits, default_features_path, dl_columns, get_branch,
                               load_features, load_fold_assignment, radiomics_columns)
-
-PROBE_MAX_ITER = 3000
+from trainer.representation_probe import fold_predictability, probe_scores
 
 
 def parse_args():
@@ -36,29 +31,6 @@ def parse_args():
                         help='development 의 fold 배정 CSV (기본: DL 가중치 디렉토리의 cls_fold_assignment.csv)')
     parser.add_argument('--output', default=None, help='결과를 CSV 로도 낼 경로')
     return parser.parse_args()
-
-
-def fold_predictability(features, folds):
-    """embedding 만으로 fold 번호를 맞히는 5-fold 정확도.
-
-    분할은 fold 번호를 라벨로 본 층화 교차검증이라 배정 CSV 의 분할과 무관하다 — 여기서 재는 것은 좌표계가 갈렸는지뿐이다.
-    정규화를 분할 앞에 두면 검증 행의 통계가 학습에 섞여 우연 수준 쪽이 낙관적으로 나온다.
-    """
-    probe = make_pipeline(StandardScaler(), LogisticRegression(max_iter=PROBE_MAX_ITER))
-    return float(cross_val_score(probe, features, folds, cv=5).mean())
-
-
-def probe_scores(features, labels, splits):
-    """배정 CSV 의 분할로 선형 probe 를 돌려 세 지표의 fold 평균을 낸다."""
-    scores = []
-    for _, (train_idx, val_idx) in splits:
-        scaler = StandardScaler().fit(features[train_idx])
-        model = LogisticRegression(max_iter=PROBE_MAX_ITER).fit(scaler.transform(features[train_idx]),
-                                                                labels[train_idx])
-        proba = model.predict_proba(scaler.transform(features[val_idx]))
-        scores.append(metrics_from_predictions(labels[val_idx], proba)['overall'])
-    return {metric: float(np.mean([score[metric] for score in scores]))
-            for metric in ('accuracy', 'macro_f1', 'macro_auroc')}
 
 
 def main():
