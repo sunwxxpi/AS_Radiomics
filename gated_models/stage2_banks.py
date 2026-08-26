@@ -6,6 +6,7 @@ fold k 체크포인트는 fold k 를 학습에서 뺐으므로 bank k 안에서 
 헤드의 마지막 선형층도 같이 담는다. stage 2 를 그 가중치 쪽으로 수축시키려면 표현만으로는 부족하다.
 """
 
+import json
 import os
 
 import numpy as np
@@ -16,7 +17,7 @@ from config import Config
 from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, FOLD_EPOCHS_CSV_NAME, PROBABILITY_COLUMNS,
                                      PROBABILITY_VALUE_COLUMNS)
 from stats.metrics import CLASS_LABELS
-from trainer.branches import GATED_STAGE2_INPUTS, build_fold_splits, file_sha256
+from trainer.branches import GATED_STAGE2_INPUTS, PROVENANCE_JSON_NAME, build_fold_splits, file_sha256
 from trainer.development_cv import check_fold_agreement
 from trainer.embedding_banks import read_provenance
 
@@ -51,6 +52,24 @@ def save_banks(path, case_ids, banks, heads):
 
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     np.savez_compressed(path, **arrays)
+
+
+def write_provenance(banks_path, checkpoint_dir, mode, features_path, assignment_path):
+    """npz 안에는 어느 체크포인트·어느 CSV 로 뽑은 것인지가 안 남아, 행 이름과 차원이 맞는 채로 값만 낡은 bank 를 못 가린다."""
+    path = os.path.join(os.path.dirname(os.path.abspath(banks_path)), PROVENANCE_JSON_NAME)
+    temp_path = path + '.tmp'
+    with open(temp_path, 'w', encoding='utf-8') as handle:
+        json.dump({'fold_checkpoints': os.path.abspath(checkpoint_dir),
+                   'mode': mode,
+                   'features': os.path.abspath(features_path),
+                   'features_sha256': file_sha256(features_path),
+                   'fold_assignment': os.path.abspath(assignment_path),
+                   'fold_assignment_sha256': file_sha256(assignment_path),
+                   'sources': list(GATED_STAGE2_INPUTS),
+                   'banks_sha256': file_sha256(banks_path)},
+                  handle, ensure_ascii=False, indent=2)
+    os.replace(temp_path, path)
+    return path
 
 
 def load_banks(path, case_ids, features_path=None, fold_assignment_path=None):

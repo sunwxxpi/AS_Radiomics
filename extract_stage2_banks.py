@@ -5,7 +5,6 @@
 """
 
 import argparse
-import json
 import os
 import sys
 import traceback
@@ -15,9 +14,9 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import Config
 from gated_models.end_to_end import EndToEndGatedTrainer
 from gated_models.stage2_banks import (STAGE2_BANKS_NPZ_NAME, check_checkpoint_provenance, extract_banks,
-                                       load_banks, save_banks)
-from trainer.branches import (GATED_STAGE2_INPUTS, PROVENANCE_JSON_NAME, default_features_path, file_sha256,
-                              get_branch, load_features, load_fold_assignment, split_by_source)
+                                       load_banks, save_banks, write_provenance)
+from trainer.branches import (GATED_STAGE2_INPUTS, default_features_path, get_branch, load_features,
+                              load_fold_assignment, split_by_source)
 from utils.logger import close_logging, setup_logging
 
 
@@ -34,24 +33,6 @@ def parse_args():
     parser.add_argument('--output', default=None,
                         help=f'낼 npz 경로 (기본: 체크포인트 디렉토리 아래 stage2_banks/{STAGE2_BANKS_NPZ_NAME})')
     return parser.parse_args()
-
-
-def write_provenance(output_path, args, assignment_path):
-    """npz 안에는 어느 체크포인트·어느 CSV 로 뽑은 것인지가 안 남아, 행 이름과 차원이 맞는 채로 값만 낡은 bank 를 못 가린다."""
-    path = os.path.join(os.path.dirname(os.path.abspath(output_path)), PROVENANCE_JSON_NAME)
-    temp_path = path + '.tmp'
-    with open(temp_path, 'w', encoding='utf-8') as handle:
-        json.dump({'fold_checkpoints': os.path.abspath(args.fold_checkpoints),
-                   'mode': args.mode,
-                   'features': os.path.abspath(args.features),
-                   'features_sha256': file_sha256(args.features),
-                   'fold_assignment': os.path.abspath(assignment_path),
-                   'fold_assignment_sha256': file_sha256(assignment_path),
-                   'sources': list(GATED_STAGE2_INPUTS),
-                   'banks_sha256': file_sha256(output_path)},
-                  handle, ensure_ascii=False, indent=2)
-    os.replace(temp_path, path)
-    return path
 
 
 def run(args, output_path, work_dir):
@@ -74,7 +55,7 @@ def run(args, output_path, work_dir):
     temp_path = output_path + '.tmp.npz'
     save_banks(temp_path, case_ids, banks, heads)
     os.replace(temp_path, output_path)
-    print(f"\n  내력: {write_provenance(output_path, args, assignment_path)}")
+    print(f"\n  내력: {write_provenance(output_path, args.fold_checkpoints, args.mode, args.features, assignment_path)}")
 
     # 쓴 것을 그대로 다시 읽어 행 수·차원·fold 를 본다. 여기서 안 걸리면 후보 훑기가 끝난 뒤에야 어긋난 것을 안다.
     reloaded, reloaded_heads = load_banks(output_path, case_ids, args.features, assignment_path)
