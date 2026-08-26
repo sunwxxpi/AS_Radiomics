@@ -6,6 +6,7 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
+from DL_Classification.dl_cls_config import dl_probs_dir
 from data.loader import DataLoader
 from data.preprocessor import DataPreprocessor
 from utils.data_splitter import DataSplitter
@@ -268,7 +269,7 @@ def run_fold_analysis(features_df, fold_name, mode, base_output_dir):
             print(f"\n  --- {fold_name} Soft Voting Ensemble 수행 ---")
             try:
                 # test 확률은 refit 모델 하나에서 나온다. fold 별 확률은 DL 팔 내부 점검용이다.
-                dl_probs_path = os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs', 'refit.csv')
+                dl_probs_path = os.path.join(dl_probs_dir(Config.DL_COMMENT_WRITER), 'refit.csv')
 
                 # Ensemble 수행
                 run_ensemble_for_fold(

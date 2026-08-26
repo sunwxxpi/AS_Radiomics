@@ -17,6 +17,7 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
+from DL_Classification.dl_cls_config import dl_probs_dir
 from data.preprocessor import DataPreprocessor
 from gated_models import run_gated_fusion_analysis
 from trainer.branches import (apply_branch_settings, branch_names, check_input_dimension,
@@ -58,7 +59,7 @@ def parse_args():
 
 
 def default_dl_probs_path(name='refit.csv'):
-    return os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs', name)
+    return os.path.join(dl_probs_dir(Config.DL_COMMENT_WRITER), name)
 
 
 def write_run_settings(args, spec, features_path, dl_probs_path, dl_development_probs_path, output_dir):

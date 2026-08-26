@@ -10,7 +10,7 @@ from tqdm import tqdm
 from torch.utils.data import DataLoader, Subset
 from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, classification_report, roc_auc_score, average_precision_score
 from dl_cls_model import create_model
-from dl_cls_config import load_config
+from dl_cls_config import dl_probs_dir, dl_results_dir, load_config
 from dl_cls_cam import generate_cam_for_sample
 
 
@@ -80,7 +80,7 @@ def evaluate_single_run(labels, probs, class_names, config, run_label):
     print(class_report)
 
     # 혼동행렬 시각화 저장
-    output_path = os.path.join('./DL_Classification', 'results', config.writer_comment)
+    output_path = dl_results_dir(config.writer_comment)
     conf_matrix_plot_path = os.path.join(output_path, 'conf_matrix', f'{run_label}.png')
     plot_confusion_matrix(conf_matrix, class_names, accuracy, f1, auc, ap, conf_matrix_plot_path)
 
@@ -106,7 +106,7 @@ def evaluate_ensemble(all_labels, all_probs, class_names, config):
         print(class_report)
 
         # 앙상블 혼동행렬 저장
-        output_path = os.path.join('./DL_Classification', 'results', config.writer_comment)
+        output_path = dl_results_dir(config.writer_comment)
         plot_path = os.path.join(output_path, 'conf_matrix', f'ensemble_{voting_type.lower().replace(" ", "_")}.png')
         plot_confusion_matrix(conf_matrix, class_names, accuracy, f1, auc, ap, plot_path)
 
@@ -161,7 +161,7 @@ def save_probabilities_csv(case_ids, labels, probs, class_names, config, run_lab
         folds: 행마다 그 행을 추론한 fold 번호. 주면 마지막에 `fold` 컬럼이 붙는다
     """
     # probs 디렉토리 생성
-    probs_dir = os.path.join('./DL_Classification', 'results', config.writer_comment, 'probs')
+    probs_dir = dl_probs_dir(config.writer_comment)
     os.makedirs(probs_dir, exist_ok=True)
 
     # DataFrame 생성
@@ -257,7 +257,7 @@ def evaluate_weights(config, model_path, test_loader, device, run_label, class_n
     print(f"{run_label} 확률값 저장 완료.")
 
     if should_save_cam and cam_samples:
-        cam_save_dir = os.path.join('./DL_Classification', 'results', config.writer_comment, 'cam_visualization', run_label)
+        cam_save_dir = os.path.join(dl_results_dir(config.writer_comment), 'cam_visualization', run_label)
         os.makedirs(cam_save_dir, exist_ok=True)
         generate_cam_for_samples(model, cam_samples, class_names, cam_save_dir)
 

@@ -8,6 +8,18 @@ sys.path.append(parent_dir)
 
 from config import Config
 
+DL_RESULTS_DIR = './DL_Classification/results'
+
+
+def dl_results_dir(writer_comment):
+    """그 `writer_comment` 로 돌린 test 단계가 쓰는 결과 디렉토리. 저장소 루트에서 실행하는 전제라 상대 경로다."""
+    return os.path.join(DL_RESULTS_DIR, writer_comment)
+
+
+def dl_probs_dir(writer_comment):
+    """그 벌의 확률 CSV 가 쌓이는 디렉토리. 융합 갈래와 development 계측기는 여기서 `refit.csv` · `development.csv` 를 읽는다."""
+    return os.path.join(dl_results_dir(writer_comment), 'probs')
+
 
 def parse_img_size(img_size_str):
     """이미지 크기 문자열을 튜플로 변환하는 함수"""

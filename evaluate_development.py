@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
+from DL_Classification.dl_cls_config import dl_probs_dir
 from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
 from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
@@ -72,8 +73,7 @@ def parse_args():
 
 
 def default_dl_probs_path():
-    return os.path.join('./DL_Classification', 'results', Config.DL_COMMENT_WRITER, 'probs',
-                        DEVELOPMENT_PROBS_CSV_NAME)
+    return os.path.join(dl_probs_dir(Config.DL_COMMENT_WRITER), DEVELOPMENT_PROBS_CSV_NAME)
 
 
 def run_settings(args, gated_spec):
