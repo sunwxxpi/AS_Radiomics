@@ -13,10 +13,9 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
+from trainer.branches import FEATURES_CSV_NAME, dl_columns, radiomics_columns
 
-META_COLUMNS = ['case_id', 'severity', 'data_source']
 SPLIT_LABELS = {'train': 'development', 'val': 'test'}
-DL_COLUMN_PREFIX = 'dl_embedding_feature_'
 CROP_WINDOW_COLUMNS = ['crop_start_x', 'crop_end_x', 'crop_start_y', 'crop_end_y', 'crop_start_z', 'crop_end_z']
 GT_DATASET_DIR = './data/datasets/Dataset004_gt_cropped'
 
@@ -37,7 +36,7 @@ def parse_args():
 
 def default_features_path(dataset_dir):
     return os.path.join(Config.EXTRACTED_FEATURES_DIR, Config.CLASSIFICATION_MODE,
-                        os.path.basename(os.path.normpath(dataset_dir)), 'features.csv')
+                        os.path.basename(os.path.normpath(dataset_dir)), FEATURES_CSV_NAME)
 
 
 def load_features(path, arm):
@@ -65,9 +64,8 @@ def check_feature_counts(features_df, arm):
 
     컬럼이 비어도 케이스별 대조의 `.all(axis=1)` 은 빈 배열을 전부 True 로 내므로, 개수를 안 보면 "전부 동일" 이라는 수치가 날조된다.
     """
-    dl_count = sum(1 for column in features_df.columns if column.startswith(DL_COLUMN_PREFIX))
-    radiomics_count = sum(1 for column in features_df.columns
-                          if column not in META_COLUMNS and not column.startswith(DL_COLUMN_PREFIX))
+    dl_count = len(dl_columns(features_df))
+    radiomics_count = len(radiomics_columns(features_df))
 
     problems = []
     if dl_count != Config.DL_EMBEDDING_DIM:
@@ -136,9 +134,7 @@ def check_labels(pred_df, gt_df):
 
 def compare_cases(pred_df, gt_df, pred_windows, gt_windows):
     """공통 케이스마다 crop 창 · DL embedding · radiomics 가 두 팔에서 같은지 표로 만든다."""
-    dl_columns = [column for column in pred_df.columns if column.startswith(DL_COLUMN_PREFIX)]
-    radiomics_columns = [column for column in pred_df.columns
-                         if column not in META_COLUMNS and not column.startswith(DL_COLUMN_PREFIX)]
+    embedding, radiomics = dl_columns(pred_df), radiomics_columns(pred_df)
 
     common = sorted(set(pred_df['case_id']) & set(gt_df['case_id']))
     pred_common = pred_df.set_index('case_id').loc[common]
@@ -153,8 +149,8 @@ def compare_cases(pred_df, gt_df, pred_windows, gt_windows):
         'split': pred_common['data_source'].to_numpy(),
         'severity': pred_common['severity'].to_numpy(),
         'crop_window_same': window_same,
-        'dl_embedding_same': (pred_common[dl_columns].to_numpy() == gt_common[dl_columns].to_numpy()).all(axis=1),
-        'radiomics_same': (pred_common[radiomics_columns].to_numpy() == gt_common[radiomics_columns].to_numpy()).all(axis=1),
+        'dl_embedding_same': (pred_common[embedding].to_numpy() == gt_common[embedding].to_numpy()).all(axis=1),
+        'radiomics_same': (pred_common[radiomics].to_numpy() == gt_common[radiomics].to_numpy()).all(axis=1),
     })
 
 
