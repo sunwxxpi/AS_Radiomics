@@ -136,6 +136,11 @@ BRANCHES = {
         use_gated_fusion=True,
         select_classifier=False,
         classifiers=('LR',),
+        # stage 2 도 427차원에 학습 258행이라 Concatenation fusion 과 같은 자리에서 같은 병이 걸렸다 — 기본 `C`=1.0 에서
+        # end-to-end 표현 위의 macro-AUROC 이 0.8393 이고 1e-4 에서 0.8623 이다. 1e-4~1e-3 이 0.8605~0.8623 으로 평평해
+        # fold 간 sd 0.019~0.029 안이다. `class_weight` 는 두 값의 차가 0.0002 라 Concatenation fusion 과 같은 쪽으로 맞췄다.
+        lr_c=1e-4,
+        lr_class_weight='balanced',
     ),
     'ensemble': BranchSpec(
         name='ensemble',
