@@ -86,8 +86,6 @@ C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 �
 
 `--embedding-banks` 를 주면 **test 조건을 흉내 낸 채로** 잰다.
 fold k 모델은 fold k 를 학습에서 뺐으므로, 그 모델로 development 322행을 다 뽑으면 fold k 행은 못 본 것이고 나머지는 외운 것이다.
-refit 임베딩을 쓸 때의 development/test 비대칭과 구조가 같다.
-`refit` 벌의 development 성적은 그 322행을 다 학습에 쓴 모델이 낸 것이라 그대로는 조절 근거가 못 된다 — 그 자리를 이 흉내가 대신한다.
 bank 는 `extract_embedding_banks.py` 가 만들고, npz 가 `case_id` 를 같이 담아 행 순서가 어긋나면 읽는 자리에서 멈춘다.
 npz 옆 내력이 그것을 뽑은 특징 CSV 의 sha256 을 담아, 행 이름과 차원은 맞는 채로 값만 낡은 bank 도 걸린다.
 영상은 `--base-dir` 이 정하고 특징 CSV 의 내력에 적힌 데이터셋과 다르면 멈춘다 — 두 마스크 팔의 케이스가 부분집합 관계라 어긋나도 "영상이 없다" 로는 안 걸린다.
@@ -298,7 +296,7 @@ classification_runs/{dataset 이름}/development_eval/{타임스탬프}/        
 ├── criteria.csv                                  # C1 · C2 판정
 ├── run_settings.csv                              # 이 실행의 특징 CSV · bank · stage 2 입력 · concat 정칙화
 ├── ensemble_weights.csv                          # fold 별로 고른 radiomics 가중치
-├── development_probabilities.csv                 # 후보별 held-out 확률. RUN_LOG 항목의 근거
+├── development_probabilities.csv                 # 후보별 held-out 확률
 └── gated/                                        # stage 1 의 fold 체크포인트와 학습 로그. bank 를 주면 bank_{N}/ 아래로 갈린다
 
 classification_runs/{dataset 이름}/gated_end_to_end/{타임스탬프}/                    # train_gated_end_to_end.py
