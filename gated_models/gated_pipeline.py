@@ -7,7 +7,8 @@ from utils.data_splitter import DataSplitter
 from utils.plotter import ResultPlotter
 from utils.file_handler import FileHandler
 from trainer.train import ModelTrainer
-from gated_models.gated_trainer import GatedFusionTrainer, refit_end_epoch
+from DL_Classification.dl_cls_rules import refit_end_epoch
+from gated_models.gated_trainer import GatedFusionTrainer
 from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from trainer.branches import get_branch
 

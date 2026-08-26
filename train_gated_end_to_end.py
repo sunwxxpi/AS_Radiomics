@@ -22,7 +22,7 @@ from config import Config
 from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_TRAIN_CONFIG, ENCODER_INITS,
                                      FOLD_EPOCHS_CSV_NAME, MODEL_NAME, PROBABILITY_COLUMNS,
                                      EndToEndGatedTrainer, build_stub_encoder)
-from gated_models.gated_trainer import refit_end_epoch
+from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
                               load_fold_assignment, split_by_source)

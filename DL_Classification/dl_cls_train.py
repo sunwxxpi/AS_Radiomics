@@ -15,6 +15,7 @@ from monai.data import worker_init_fn
 from monai.utils import set_determinism
 from dl_cls_config import load_config
 from dl_cls_model import create_model
+from dl_cls_rules import calculate_class_weights, refit_end_epoch
 from dl_cls_valid import validate
 # dl_cls_dataset 이 부모 디렉토리를 sys.path 에 넣은 뒤라야 찾을 수 있다.
 from config import Config
@@ -240,18 +241,6 @@ def load_fold_best_epochs(save_path, config, require_all_folds=True):
     return frame
 
 
-def refit_end_epoch(best_epochs):
-    """5-fold best epoch 들의 중앙값을 refit 의 종료 epoch 으로 쓴다.
-
-    평균이 아닌 이유는 분포가 한쪽으로 늘어지기 때문이다 (옛 split 실측 46 / 28 / 77 / 47 / 45).
-    fold 수가 짝수면 중앙값이 정수가 아니므로 내림한다.
-    """
-    if len(best_epochs) == 0:
-        raise ValueError("best epoch 이 하나도 없어 refit 종료 epoch 을 정할 수 없다")
-
-    return int(np.median(best_epochs))
-
-
 def freeze_backbone(model):
     """Freeze backbone parameters for head-only training"""
     if hasattr(model, 'backbone'):
@@ -408,26 +397,6 @@ def train_phase(config, model, train_loader, val_loader, criterion, optimizer, l
 
     print(f"=== {phase_name} Phase Completed ===\n")
     return model
-
-
-def calculate_class_weights(data_loader, num_classes):
-    """학습 데이터셋의 클래스별 분포를 기반으로 가중치를 자동 계산"""
-    class_counts = torch.zeros(num_classes)
-    
-    # 전체 데이터에서 클래스별 개수 계산
-    for batch in data_loader:
-        labels = batch['labels']
-        for label in labels:
-            class_counts[label] += 1
-    
-    # 역가중치 계산 (전체 샘플 수 / (클래스 수 × 클래스별 샘플 수))
-    total_samples = class_counts.sum()
-    weights = total_samples / (num_classes * class_counts)
-    
-    # 가중치가 inf가 되는 경우 방지
-    weights = torch.where(class_counts == 0, torch.tensor(1.0), weights)
-    
-    return weights
 
 
 def train(config, train_loader, val_loader, fold):

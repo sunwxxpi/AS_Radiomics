@@ -8,19 +8,9 @@ from torch.utils.data import Dataset, DataLoader
 from sklearn.preprocessing import StandardScaler, LabelEncoder
 from sklearn.metrics import accuracy_score, f1_score, precision_score, recall_score, confusion_matrix, classification_report
 from tqdm import tqdm
+from DL_Classification.dl_cls_rules import calculate_class_weights
 from gated_models.gated_model import GatedFusionClassifier
 from trainer.branches import build_fold_splits, select_folds
-
-
-def refit_end_epoch(best_epochs):
-    """fold 별 best epoch 의 중앙값. DL 팔이 refit 종료 epoch 을 정하는 방식과 같다.
-
-    평균이 아닌 이유는 분포가 한쪽으로 늘어지기 때문이고, fold 수가 짝수면 중앙값이 정수가 아니므로 내림한다.
-    """
-    if len(best_epochs) == 0:
-        raise ValueError("best epoch 이 하나도 없어 refit 종료 epoch 을 정할 수 없다")
-
-    return int(np.median(best_epochs))
 
 
 def set_seed(seed=42):
@@ -34,34 +24,6 @@ def set_seed(seed=42):
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
     
-
-def calculate_class_weights(data_loader, num_classes):
-    """학습 데이터셋의 클래스별 분포를 기반으로 가중치를 자동 계산
-
-    Args:
-        data_loader (DataLoader): 학습 데이터 로더
-        num_classes (int): 클래스 개수
-
-    Returns:
-        torch.Tensor: 클래스별 가중치
-    """
-    class_counts = torch.zeros(num_classes)
-
-    # 전체 데이터에서 클래스별 개수 계산
-    for batch in data_loader:
-        labels = batch['label']
-        for label in labels:
-            class_counts[label] += 1
-
-    # 역가중치 계산 (전체 샘플 수 / (클래스 수 × 클래스별 샘플 수))
-    total_samples = class_counts.sum()
-    weights = total_samples / (num_classes * class_counts)
-
-    # 가중치가 inf가 되는 경우 방지
-    weights = torch.where(class_counts == 0, torch.tensor(1.0), weights)
-
-    return weights
-
 
 class GatedFusionDataset(Dataset):
     """Radiomics + DL Features Dataset"""
@@ -236,7 +198,8 @@ class GatedFusionTrainer:
 
     def _build_criterion(self, train_loader):
         """학습 로더의 클래스 분포로 가중치를 세운 CrossEntropyLoss."""
-        weights = calculate_class_weights(train_loader, self.model_config['num_classes']).to(self.device)
+        weights = calculate_class_weights(train_loader, self.model_config['num_classes'],
+                                          label_key='label').to(self.device)
         self.logger.info(f"Calculated weights for CrossEntropyLoss: {weights.cpu().numpy()}")
         return nn.CrossEntropyLoss(label_smoothing=0.1, weight=weights)
 
