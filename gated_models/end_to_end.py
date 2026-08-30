@@ -176,9 +176,12 @@ class GatedImageDataset(Dataset):
         }
 
 
-def image_path_of(case_id, data_source):
-    """`data_source` 가 development 와 test 의 영상 디렉토리를 가른다."""
-    directory = Config.IMAGE_TR_DIR if data_source == 'train' else Config.IMAGE_VAL_DIR
+def image_path_of(case_id, data_source, base_dir=None):
+    """`data_source` 가 development 와 test 의 영상 디렉토리를 가른다. `base_dir` 를 주면 그 데이터셋의 같은 자리를 본다."""
+    if base_dir is None:
+        directory = Config.IMAGE_TR_DIR if data_source == 'train' else Config.IMAGE_VAL_DIR
+    else:
+        directory = os.path.join(base_dir, 'imagesTr' if data_source == 'train' else 'imagesVal')
     return os.path.join(directory, f'{case_id}_0000.nii.gz')
 
 
@@ -218,8 +221,11 @@ class EndToEndGatedTrainer:
         set_seed(self.random_seed)
         self.train_transform, self.test_transform = build_transforms(Config.DL_IMG_SIZE)
 
-    def prepare_data(self, features_df, fit=True):
-        """radiomics 열·영상 경로·라벨을 뽑는다. 정규화는 fold 의 train 이 정해진 뒤에 건다."""
+    def prepare_data(self, features_df, fit=True, base_dir=None):
+        """radiomics 열·영상 경로·라벨을 뽑는다. 정규화는 fold 의 train 이 정해진 뒤에 건다.
+
+        `base_dir` 는 다른 데이터셋의 영상을 같은 케이스 이름으로 읽는 자리다 — GT 마스크로 자른 벌은 창이 달라 영상도 다르다.
+        """
         radiomics_cols = radiomics_columns(features_df)
         if not radiomics_cols:
             raise ValueError("radiomics 특징을 찾을 수 없다")
@@ -234,7 +240,7 @@ class EndToEndGatedTrainer:
         if unknown:
             raise ValueError(f"모르는 severity {unknown}")
 
-        image_paths = [image_path_of(case_id, data_source)
+        image_paths = [image_path_of(case_id, data_source, base_dir)
                        for case_id, data_source in zip(features_df['case_id'], features_df['data_source'])]
         missing = [path for path in image_paths if not os.path.exists(path)]
         if missing:

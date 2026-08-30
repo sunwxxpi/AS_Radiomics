@@ -222,35 +222,48 @@ def check_head_reproduces(model, penultimate, case_ids, recorded, fold):
     return float(delta.max())
 
 
+def load_model(trainer, data, tag, checkpoint):
+    """체크포인트를 통째로 실은 추론용 모델. 인코더 가중치는 체크포인트가 덮으므로 따로 안 싣는다."""
+    model = trainer._build_model(data, tag, load_encoder=False)
+    model.load_state_dict(torch.load(checkpoint, map_location=trainer.device)['model_state_dict'])
+    model.eval()
+    return model
+
+
+def head_layer(model):
+    """헤드의 마지막 선형층 `(W, b)`."""
+    last = model.fusion.classifier[-1]
+    return last.weight.detach().cpu().numpy(), last.bias.detach().cpu().numpy()
+
+
+def extract_representations(trainer, model, data, sources):
+    """`data` 전 행의 stage 2 표현을 `{표현: (N, D)}` 로. 스케일러는 부르는 쪽이 맞춰 둔 것을 쓴다."""
+    loader = trainer._loader(data, np.arange(len(data['case_ids'])), trainer.test_transform, shuffle=False)
+    collected = {source: [] for source in sources}
+    with torch.no_grad():
+        for batch in loader:
+            radiomics = batch['radiomics'].to(trainer.device)
+            embedding = model.embedding_norm(model.backbone(batch['image'].to(trainer.device)))
+            for source in sources:
+                collected[source].append(
+                    model.fusion.extract_stage2_features(radiomics, embedding, source).cpu().numpy())
+    return {source: np.concatenate(parts, axis=0) for source, parts in collected.items()}
+
+
 def extract_banks(trainer, checkpoint_dir, development_df, fold_of_case, stage1_probabilities):
     """fold 체크포인트마다 development 전 행의 표현을 뽑는다.
 
     스케일러는 그 fold 의 train 으로만 맞춘다 — stage 1 을 학습할 때와 같은 통계여야 표현이 그때와 같다.
     """
     data = trainer.prepare_data(development_df)
-    every = np.arange(len(development_df))
 
     banks, heads = {}, {}
     for fold, (train_idx, _) in build_fold_splits(development_df, fold_of_case):
         print(f"\n  === fold {fold} 표현 추출 ===", flush=True)
         trainer.fit_scaler(data['X_radiomics'][train_idx], fold)
-        model = trainer._build_model(data, fold, load_encoder=False)
-        model.load_state_dict(torch.load(checkpoint_path(checkpoint_dir, fold),
-                                         map_location=trainer.device)['model_state_dict'])
+        model = load_model(trainer, data, fold, checkpoint_path(checkpoint_dir, fold))
 
-        loader = trainer._loader(data, every, trainer.test_transform, shuffle=False)
-        model.eval()
-        collected = {source: [] for source in GATED_STAGE2_INPUTS}
-        with torch.no_grad():
-            for batch in loader:
-                radiomics = batch['radiomics'].to(trainer.device)
-                embedding = model.embedding_norm(model.backbone(batch['image'].to(trainer.device)))
-                for source in GATED_STAGE2_INPUTS:
-                    collected[source].append(
-                        model.fusion.extract_stage2_features(radiomics, embedding, source).cpu().numpy())
-
-        for source, parts in collected.items():
-            values = np.concatenate(parts, axis=0)
+        for source, values in extract_representations(trainer, model, data, GATED_STAGE2_INPUTS).items():
             banks[(fold, source)] = values
             print(f"    {source}: {values.shape[1]}차원")
 
@@ -258,8 +271,7 @@ def extract_banks(trainer, checkpoint_dir, development_df, fold_of_case, stage1_
                                       stage1_probabilities, fold)
         print(f"    체크포인트 확인: stage 1 이 남긴 held-out 확률과 최대 {moved:.1e} 차이")
 
-        last = model.fusion.classifier[-1]
-        heads[fold] = (last.weight.detach().cpu().numpy(), last.bias.detach().cpu().numpy())
+        heads[fold] = head_layer(model)
         del model
 
     return data['case_ids'], banks, heads

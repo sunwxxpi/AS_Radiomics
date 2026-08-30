@@ -265,14 +265,14 @@ def probability_rows(predictions):
     return rows
 
 
-def save_test_predictions(output_dir, case_ids, y_true, y_proba):
+def save_test_predictions(output_dir, case_ids, y_true, y_proba, model_name=MODEL_NAME):
     frame = pd.DataFrame({
         'case_id': case_ids,
         'actual_label': [CLASS_LABELS[index] for index in y_true],
-        f'{MODEL_NAME}_predicted': [CLASS_LABELS[index] for index in y_proba.argmax(1)],
+        f'{model_name}_predicted': [CLASS_LABELS[index] for index in y_proba.argmax(1)],
     })
     for index, label in enumerate(CLASS_LABELS):
-        frame[f'{MODEL_NAME}_{label}_probability'] = y_proba[:, index]
+        frame[f'{model_name}_{label}_probability'] = y_proba[:, index]
     frame = frame.sort_values('case_id')
     frame.to_csv(os.path.join(output_dir, PREDICTIONS_CSV_NAME), index=False)
     return frame
