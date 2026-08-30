@@ -19,9 +19,9 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
-from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_TRAIN_CONFIG, ENCODER_INITS,
-                                     FOLD_EPOCHS_CSV_NAME, MODEL_NAME, PROBABILITY_COLUMNS,
-                                     EndToEndGatedTrainer, build_stub_encoder)
+from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
+                                     END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, MODEL_NAME,
+                                     PROBABILITY_COLUMNS, EndToEndGatedTrainer, build_stub_encoder)
 from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
@@ -63,7 +63,24 @@ def parse_args():
                         help='dl: DL 팔이 학습한 그 fold 의 인코더, coca: COCA 사전학습 그대로')
     parser.add_argument('--smoke-test', action='store_true',
                         help='가짜 데이터와 작은 인코더로 배선만 확인한다. 성적에 뜻이 없다')
+    sweep = parser.add_argument_group('stage 1 설정', 'development 5-fold 로만 견주는 축. 안 주면 기본값이다')
+    sweep.add_argument('--seed', type=int, default=END_TO_END_RANDOM_SEED)
+    sweep.add_argument('--learning-rate', type=float, default=None)
+    sweep.add_argument('--backbone-lr-ratio', type=float, default=None)
+    sweep.add_argument('--weight-decay', type=float, default=None)
+    sweep.add_argument('--dropout', type=float, default=None)
+    sweep.add_argument('--epochs', type=int, default=None)
+    sweep.add_argument('--patience', type=int, default=None)
     return parser.parse_args()
+
+
+def config_overrides(args):
+    """CLI 로 준 stage 1 설정만 모아 기본 설정 위에 덮는다."""
+    train = {key: getattr(args, key) for key in ('learning_rate', 'backbone_lr_ratio', 'weight_decay',
+                                                 'epochs', 'patience')
+             if getattr(args, key) is not None}
+    model = {'dropout': args.dropout} if args.dropout is not None else {}
+    return train, model
 
 
 def parse_folds(text, stage):
@@ -142,6 +159,9 @@ def run_settings(args, trainer, encoder_init):
         'batch_size': trainer.train_config['batch_size'],
         'learning_rate': trainer.train_config['learning_rate'],
         'backbone_lr_ratio': trainer.train_config['backbone_lr_ratio'],
+        'weight_decay': trainer.train_config['weight_decay'],
+        'patience': trainer.train_config['patience'],
+        'dropout': trainer.model_config['dropout'],
         'random_seed': trainer.random_seed,
     }
 
@@ -269,12 +289,17 @@ def run(args, output_dir):
     # 가짜 인코더에는 DL 팔의 가중치를 실을 수 없다.
     encoder_init = 'coca' if args.smoke_test else args.encoder_init
     print(f"  인코더 초기화: {encoder_init}")
+    train_overrides, model_overrides = config_overrides(args)
     trainer = EndToEndGatedTrainer(
         output_dir=output_dir,
-        train_config=SMOKE_TRAIN_CONFIG if args.smoke_test else None,
+        train_config={**(SMOKE_TRAIN_CONFIG if args.smoke_test else END_TO_END_TRAIN_CONFIG), **train_overrides},
+        model_config={**END_TO_END_MODEL_CONFIG, **model_overrides},
         encoder_factory=functools.partial(build_stub_encoder, Config.DL_EMBEDDING_DIM) if args.smoke_test else None,
-        encoder_init=encoder_init
+        encoder_init=encoder_init,
+        random_seed=args.seed
     )
+    if train_overrides or model_overrides or args.seed != END_TO_END_RANDOM_SEED:
+        print(f"  stage 1 설정 덮어씀: { {**train_overrides, **model_overrides, 'seed': args.seed} }")
 
     moved = trainer.check_wiring(trainer.prepare_data(development_df))
     print(f"  배선 확인: 입력을 흔들었을 때 로짓이 움직인 폭 {  {name: round(value, 4) for name, value in moved.items()} }")
