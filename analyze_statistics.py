@@ -28,14 +28,17 @@ AGREEMENT_METRICS = ('exact_agreement', 'cohen_kappa', 'quadratic_weighted_kappa
 
 
 def read_manifest(path):
-    """갈래별 확률 CSV 위치와 부트스트랩 설정이 적힌 manifest.
+    """갈래별 확률 CSV 위치와 부트스트랩 설정이 적힌 manifest 파일."""
+    with open(path, encoding='utf-8') as handle:
+        return parse_manifest(json.load(handle))
+
+
+def parse_manifest(manifest):
+    """manifest 의 dict 를 갈래 명세와 부트스트랩 설정으로 푼다.
 
     `proposed` 는 Δ 와 p 값의 기준이 되는 갈래 이름이고 `sources` 의 이름 중 하나여야 한다.
     `confidence` 는 구간의 신뢰수준, `alpha` 는 유의 판정의 경계다 — 둘은 서로 다른 값을 가질 수 있다.
     """
-    with open(path, encoding='utf-8') as handle:
-        manifest = json.load(handle)
-
     specs = [SourceSpec(name=entry['name'], layout=entry['layout'], path=entry['path'],
                         model=entry.get('model'), features=entry.get('features'))
              for entry in manifest['sources']]
@@ -157,6 +160,23 @@ def source_rows(specs, tables):
                          for spec, table in zip(specs, tables)])
 
 
+def analyze(manifest, tables):
+    """읽어 둔 갈래 표들 위에서 다섯 결과표를 만든다. 키가 저장할 파일명이다."""
+    reference = tables[0]
+    indices = stratified_resample_indices(reference.y_true, manifest['n_bootstrap'], manifest['random_state'])
+
+    point = {table.name: metrics_from_predictions(table.y_true, table.y_proba) for table in tables}
+    draws = {table.name: bootstrap_distributions(table, indices) for table in tables}
+
+    return {
+        'overall_metrics.csv': overall_rows(tables, point, draws, manifest['confidence']),
+        'classwise_metrics.csv': classwise_rows(tables, point, draws, manifest['confidence']),
+        'agreement.csv': agreement_rows(tables, point, draws, manifest['confidence']),
+        'auroc_comparison.csv': comparison_rows(tables, point, draws, manifest['proposed'], manifest['alpha']),
+        'sources.csv': source_rows(manifest['specs'], tables),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', required=True, help='갈래별 확률 CSV 위치를 적은 JSON')
@@ -173,19 +193,9 @@ def main():
     distribution = np.bincount(reference.y_true, minlength=N_CLASSES)
     print("  정답 분포: " + ", ".join(f"{label}={count}" for label, count in zip(CLASS_LABELS, distribution)))
 
-    indices = stratified_resample_indices(reference.y_true, manifest['n_bootstrap'], manifest['random_state'])
-
-    point = {table.name: metrics_from_predictions(table.y_true, table.y_proba) for table in tables}
-    draws = {table.name: bootstrap_distributions(table, indices) for table in tables}
+    outputs = analyze(manifest, tables)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    outputs = {
-        'overall_metrics.csv': overall_rows(tables, point, draws, manifest['confidence']),
-        'classwise_metrics.csv': classwise_rows(tables, point, draws, manifest['confidence']),
-        'agreement.csv': agreement_rows(tables, point, draws, manifest['confidence']),
-        'auroc_comparison.csv': comparison_rows(tables, point, draws, manifest['proposed'], manifest['alpha']),
-        'sources.csv': source_rows(manifest['specs'], tables),
-    }
     for filename, frame in outputs.items():
         frame.to_csv(os.path.join(args.output_dir, filename), index=False)
         print(f"  저장: {os.path.join(args.output_dir, filename)} ({len(frame)} 행)")

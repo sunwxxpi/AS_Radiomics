@@ -27,6 +27,7 @@ python DL_Classification/dl_cls_test.py --enable_cam
 python DL_Classification/dl_cls_test.py --stage development        # development 확률 CSV. test 를 열지 않는다
 
 python analyze_statistics.py --manifest <manifest.json> --output-dir <dir>
+python collect_results.py                                          # results/manifest.json 이 정본으로 지정한 run 에서 test · development 결과를 results/ 로 모은다
 
 tensorboard --logdir DL_Classification/logs/{writer_comment}
 ```
@@ -194,6 +195,15 @@ manifest 는 갈래마다 어느 CSV 의 어느 열을 읽을지 적는다. `pro
 
 `--output-dir` 에 `overall_metrics.csv` · `classwise_metrics.csv` · `agreement.csv` · `auroc_comparison.csv` · `sources.csv` 를 쓴다.
 계층을 고쳤으면 `python stats/self_check.py` 로 확인한다 — 45초쯤 걸리고 실패가 있으면 종료코드 1 이다.
+
+### 결과 모으기
+
+`collect_results.py` 는 `results/manifest.json` 이 실험마다 가리키는 정본 run 에서 test 와 development 결과를 읽어 `results/{실험}/` 아래에 모은다.
+어느 run 이 정본인지는 이 manifest 하나가 정한다 — 타임스탬프 디렉토리는 실행마다 새로 생기므로, 결과를 갱신했으면 manifest 의 경로를 바꾸고 다시 돌린다.
+`test.sources` 는 통계 계층의 manifest 와 같은 형식이고, `comparison` 을 false 로 둔 갈래는 예측 · 확률 · 지표 표에는 실리지만 Δ 검정의 비교 대상에서는 빠진다.
+`development.rename` 은 계측기가 쓴 갈래 이름을 test 쪽 이름으로 맞추며, 여섯 갈래의 이름 집합이 test 의 비교 갈래와 다르면 멈춘다.
+`results/{실험}/` 의 `test/` · `development/` · `sources.csv` 는 돌릴 때마다 지우고 다시 만드니 손으로 고친 파일을 거기 두지 않는다.
+CSV 는 git 밖이고 manifest 와 스크립트만 추적한다 — 표가 필요하면 다시 돌린다.
 
 ## 데이터
 
@@ -375,6 +385,20 @@ DL_Classification/
 ├── results/{writer_comment}/probs/refit.csv         # test 확률. ensemble 의 선행 조건
 ├── results/{writer_comment}/probs/fold_{N}.csv      # fold 별 test 확률. DL 팔 내부 점검용
 └── results/{writer_comment}/probs/development.csv   # development 322 의 OOF 확률. 계측기의 선행 조건
+```
+
+```
+results/                                             # collect_results.py. 위 run 들 가운데 manifest 가 정본으로 지정한 것만 모은다
+├── manifest.json                                    # 실험 이름 → 갈래별 정본 run 경로. git 이 추적하는 유일한 파일
+└── {실험}/
+    ├── sources.csv                                  # 읽은 원본 파일 전부의 경로 · sha256 · 수집 시각
+    ├── test/predictions.csv                         # 환자 × 갈래 예측 라벨
+    ├── test/probabilities.csv                       # 환자 × 갈래 × 클래스 확률 (long)
+    ├── test/metrics.csv                             # 갈래별 accuracy · macro-F1 · macro-AUROC 점추정. CI 는 stats/ 에 있다
+    ├── test/stats/                                  # analyze_statistics.py 의 다섯 표. 비교 갈래로만 낸다
+    ├── development/metrics.csv, fold_metrics.csv    # 계측기의 여섯 갈래 mean ± sd 와 fold 별 지표
+    ├── development/stage2_grid.csv                  # stage 2 격자 전체에 순위와 제안 후보 표시를 붙인 표. stage2_optimism.csv 도 같이 둔다
+    └── development/stage1_sweep.csv                 # sweep 벌마다 설정과 stage 1 헤드 · 제안 후보의 development 평균, 그 Δ
 ```
 
 `main.py` 쪽 `dataset_type` 은 `BASE_DIR` 이름에서 유도된다.
