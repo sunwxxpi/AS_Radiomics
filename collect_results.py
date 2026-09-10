@@ -11,6 +11,7 @@ import os
 import shutil
 import sys
 
+import numpy as np
 import pandas as pd
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
@@ -104,25 +105,104 @@ def rename_models(frame, rename, what):
     return frame.assign(model=frame['model'].map(lambda name: rename.get(name, name)))
 
 
+def replace_stage2_models(summary, folds, grid, grid_folds, replacements):
+    """최종 모델은 이름뿐 아니라 요약과 모든 fold 행을 같은 실행에서 가져온다."""
+    summary, folds = summary.copy(), folds.copy()
+    for target, source in replacements.items():
+        old = summary['model'] == target
+        selected = grid.loc[grid['model'] == source]
+        old_folds = folds.loc[folds['model'] == target].set_index('fold').sort_index()
+        new_folds = grid_folds.loc[grid_folds['model'] == source].set_index('fold').sort_index()
+        if old.sum() != 1 or len(selected) != 1:
+            raise ValueError(f"stage 2 교체 행이 없거나 중복이다: {target} / {source}")
+        if (old_folds.empty or not old_folds.index.is_unique or not new_folds.index.is_unique
+                or not old_folds.index.equals(new_folds.index)
+                or not old_folds['n'].equals(new_folds['n'])):
+            raise ValueError(f"stage 2 교체 전후 fold 배정 또는 표본 수가 다르다: {target}")
+        summary.loc[old, :] = selected.assign(model=target)[summary.columns].to_numpy()
+        folds = pd.concat([folds.loc[folds['model'] != target],
+                           new_folds.reset_index().assign(model=target)[folds.columns]], ignore_index=True)
+    return summary, folds
+
+
+def validate_development(summary, folds, comparison_names):
+    if not summary['model'].is_unique or set(summary['model']) != comparison_names:
+        raise ValueError('development 요약과 test 비교 모델이 다르거나 중복이다')
+    if set(folds['model']) != comparison_names or folds.duplicated(['model', 'fold']).any():
+        raise ValueError('development fold 모델이 다르거나 중복이다')
+    counts = folds.pivot(index='fold', columns='model', values='n')
+    if counts.empty or counts.isna().any().any() or not counts.eq(counts.iloc[:, 0], axis=0).all().all():
+        raise ValueError('development 모델별 fold 또는 표본 수가 다르다')
+    metrics = [column.removesuffix('_mean') for column in STAGE2_METRIC_COLUMNS]
+    if not np.isfinite(folds[metrics].to_numpy()).all():
+        raise ValueError('development fold 지표에 유한하지 않은 값이 있다')
+    grouped = folds.groupby('model')[metrics]
+    expected = grouped.mean().add_suffix('_mean').join(grouped.std(ddof=1).add_suffix('_sd'))
+    actual = summary.set_index('model').loc[expected.index, expected.columns]
+    if not np.allclose(actual, expected, rtol=0, atol=1e-12):
+        raise ValueError('development 요약이 fold 평균 또는 표준편차와 다르다')
+
+
+def criteria_margins(summary, proposed):
+    """C1 세 차이와 C2 차이를 기록한다. 동률은 통과가 아니다."""
+    single = ['Radiomics-only', 'Deep-learning-only']
+    values = summary.set_index('model')
+    if (len(values) != 6 or not values.index.is_unique or proposed in single
+            or proposed not in values.index or not set(single) <= set(values.index)
+            or not np.isfinite(values[list(STAGE2_METRIC_COLUMNS)].to_numpy()).all()):
+        raise ValueError('C1/C2 판정에는 유한한 지표를 가진 여섯 비교 모델이 필요하다')
+    rows = []
+    for column in STAGE2_METRIC_COLUMNS:
+        comparator = values.drop(index=proposed)[column].idxmax()
+        delta = float(values.at[proposed, column] - values.at[comparator, column])
+        rows.append({'criterion': 'C1', 'metric': column.removesuffix('_mean'),
+                     'model': proposed, 'comparator': comparator, 'margin': delta, 'passed': delta > 0})
+    column = 'macro_auroc_mean'
+    weakest = values.drop(index=single)[column].idxmin()
+    strongest = values.loc[single, column].idxmax()
+    delta = float(values.at[weakest, column] - values.at[strongest, column])
+    rows.append({'criterion': 'C2', 'metric': 'macro_auroc', 'model': weakest,
+                 'comparator': strongest, 'margin': delta, 'passed': delta > 0})
+    return pd.DataFrame(rows)
+
+
 def collect_development(development, comparison_names, output_dir, log):
     """계측기의 여섯 갈래 표, stage 2 격자, stage 1 sweep 을 한 자리에 쓴다."""
     rename = development.get('rename', {})
     evaluation = development['evaluation']
 
-    summary = rename_models(log.read_csv('development', 'summary', os.path.join(evaluation, 'summary.csv')), rename, 'summary')
-    if set(summary['model']) != comparison_names:
-        raise ValueError(f"development 의 갈래 {sorted(summary['model'])} 와 test 의 비교 갈래 {sorted(comparison_names)} 가 다르다")
-    write_csv(summary, os.path.join(output_dir, 'metrics.csv'))
-
-    fold_metrics = rename_models(log.read_csv('development', 'fold_metrics', os.path.join(evaluation, 'fold_metrics.csv')),
-                                 rename, 'fold_metrics')
-    write_csv(fold_metrics, os.path.join(output_dir, 'fold_metrics.csv'))
+    original_summary = log.read_csv('development', 'summary', os.path.join(evaluation, 'summary.csv'))
+    original_folds = log.read_csv('development', 'fold_metrics', os.path.join(evaluation, 'fold_metrics.csv'))
+    summary = rename_models(original_summary, rename, 'summary')
+    fold_metrics = rename_models(original_folds, rename, 'fold_metrics')
 
     grid_dir = development['stage2_grid']
     proposed = development['proposed_candidate']
     grid = log.read_csv('stage2_grid', 'summary', os.path.join(grid_dir, 'stage2_summary.csv'))
     if proposed not in set(grid['model']):
         raise ValueError(f"stage 2 격자에 제안 후보가 없다: {proposed}")
+    replacements = development.get('stage2_models', {})
+    if replacements:
+        grid_folds = log.read_csv('stage2_grid', 'fold_metrics', os.path.join(grid_dir, 'stage2_fold_metrics.csv'))
+        summary, fold_metrics = replace_stage2_models(summary, fold_metrics, grid, grid_folds, replacements)
+    validate_development(summary, fold_metrics, comparison_names)
+    if replacements:
+        write_csv(original_summary, os.path.join(output_dir, 'legacy_metrics.csv'))
+        write_csv(original_folds, os.path.join(output_dir, 'legacy_fold_metrics.csv'))
+    write_csv(summary, os.path.join(output_dir, 'metrics.csv'))
+    write_csv(fold_metrics, os.path.join(output_dir, 'fold_metrics.csv'))
+    if development.get('proposed_model'):
+        write_csv(criteria_margins(summary, development['proposed_model']), os.path.join(output_dir, 'criteria.csv'))
+    source_rows = []
+    for name in summary['model']:
+        is_stage2 = name in replacements
+        original_name = next((old for old, new in rename.items() if new == name), name)
+        source_rows.append({'model': name, 'source_model': replacements.get(name, original_name),
+                            'summary_path': os.path.join(grid_dir if is_stage2 else evaluation,
+                                                         'stage2_summary.csv' if is_stage2 else 'summary.csv'),
+                            'fold_metrics_path': os.path.join(grid_dir if is_stage2 else evaluation,
+                                                              'stage2_fold_metrics.csv' if is_stage2 else 'fold_metrics.csv')})
+    write_csv(pd.DataFrame(source_rows), os.path.join(output_dir, 'model_sources.csv'))
     grid = grid.sort_values('macro_auroc_mean', ascending=False, kind='stable').reset_index(drop=True)
     grid.insert(0, 'rank', range(1, len(grid) + 1))
     grid.insert(1, 'proposed', grid['model'] == proposed)
