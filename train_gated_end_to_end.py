@@ -21,7 +21,7 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import Config
 from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
                                      END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, MODEL_NAME,
-                                     PROBABILITY_COLUMNS, EndToEndGatedTrainer, build_stub_encoder)
+                                     PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, EndToEndGatedTrainer, build_stub_encoder)
 from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
@@ -163,6 +163,7 @@ def run_settings(args, trainer, encoder_init):
         'patience': trainer.train_config['patience'],
         'dropout': trainer.model_config['dropout'],
         'random_seed': trainer.random_seed,
+        'epoch_loss_aggregation': EPOCH_LOSS_AGGREGATION,
     }
 
 

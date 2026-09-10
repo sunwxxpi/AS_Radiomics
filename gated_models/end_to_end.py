@@ -59,6 +59,7 @@ END_TO_END_MODEL_CONFIG = {
 }
 
 END_TO_END_RANDOM_SEED = 50
+EPOCH_LOSS_AGGREGATION = 'class_weighted_mean_v1'
 
 
 def set_seed(seed):
@@ -333,7 +334,7 @@ class EndToEndGatedTrainer:
     def _run_epoch(self, model, loader, criterion, optimizer, description):
         training = optimizer is not None
         model.train() if training else model.eval()
-        total_loss, correct, seen = 0.0, 0, 0
+        total_loss, total_weight, correct, seen = 0.0, 0.0, 0, 0
 
         with torch.set_grad_enabled(training):
             for batch in tqdm(loader, desc=description, leave=False):
@@ -348,11 +349,15 @@ class EndToEndGatedTrainer:
                     loss.backward()
                     optimizer.step()
 
-                total_loss += loss.item()
+                # CE의 분모로 합산해야 작은 마지막 batch와 클래스 구성이 종료 loss를 왜곡하지 않는다.
+                batch_weight = (labels.numel() if criterion.weight is None
+                                else criterion.weight[labels].sum().item())
+                total_loss += loss.item() * batch_weight
+                total_weight += batch_weight
                 correct += logits.argmax(1).eq(labels).sum().item()
                 seen += labels.size(0)
 
-        return total_loss / len(loader), 100.0 * correct / seen
+        return total_loss / total_weight, 100.0 * correct / seen
 
     def _checkpoint_path(self, tag):
         name = 'refit_model.pth' if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'

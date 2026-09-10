@@ -141,7 +141,7 @@ development 로 표준화와 헤드로 수축시킨 다항 LR(`--anchor-c`, 기�
 `--gt-features` 와 `--gt-base-dir` 로 GT 마스크 벌의 test 프레임을 같이 주면 **같은 fit** 으로 그 프레임도 추론해 `gt_arm/` 아래에 낸다 — 짝비교는 두 프레임이 같은 stage 2 를 지나야 성립한다.
 **`--fake-test-fold N` 은 development 의 fold N 을 test 자리에 두고 그 fold 의 체크포인트로 돈다.** 진짜 test 행은 읽지 않으므로 test 관측 횟수가 안 오른다.
 `--reference-stage2-eval` 로 계측기 출력 디렉토리를 주면 그 fold 의 성적을 `stage2_fold_metrics.csv` 의 같은 후보와 대조하고, 어긋나면 멈춘다.
-refit 체크포인트로 돌리면 test 83 을 여는 것이다 — `RUN_LOG.md` 의 관측 횟수를 올린다.
+refit 체크포인트로 돌리면 test 83 을 여는 것이다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 

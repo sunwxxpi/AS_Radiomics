@@ -177,8 +177,6 @@ def run(args, output_dir):
         raise FileNotFoundError(f"체크포인트가 없다: {checkpoint}")
     print(f"  체크포인트: {checkpoint}")
     print(f"  development {len(development_df)}행으로 맞추고 test {len(test_df)}행을 추론한다 · stage 2 C={args.anchor_c:g}")
-    if args.fake_test_fold is None:
-        print("  **진짜 test 를 연다 — RUN_LOG 의 관측 횟수를 올린다.**")
     pd.DataFrame([run_settings(args, checkpoint, development_df, test_df)]).to_csv(
         os.path.join(output_dir, SETTINGS_CSV_NAME), index=False)
 

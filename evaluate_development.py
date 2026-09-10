@@ -205,7 +205,7 @@ def gated_predictions(development_df, fold_of_case, output_dir, spec, banks=None
 
 
 def probability_rows(predictions_by_key, fold_of_case):
-    """후보마다의 held-out 확률을 케이스 한 행으로 모은다. RUN_LOG 항목의 근거가 이 파일이다."""
+    """후보마다의 held-out 확률을 케이스 한 행으로 모은다."""
     frame = None
     for key, predictions in predictions_by_key.items():
         aligned = align(predictions)

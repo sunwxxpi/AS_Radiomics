@@ -8,6 +8,7 @@ docs/
 
 extracted_features/
 classification_runs/
+/results/
 
 data/datasets/
 data/datasets_raw/
