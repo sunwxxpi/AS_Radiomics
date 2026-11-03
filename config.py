@@ -59,14 +59,14 @@ class Config:
         'configuration': '3d_fullres',
         'dataset_json_file': './DL_Classification/nnUNet/COCA_dataset.json',
         'checkpoint_file': './DL_Classification/nnUNet/COCA_checkpoint_final.pth',
-        'plans_file_norm': './DL_Classification/nnUNet/AVC_nnUNetResEncUNetLPlans.json'
+        'plans_file_norm': './DL_Classification/nnUNet/AVC_DEV166_nnUNetResEncUNetLPlans.json'
     }
     
     # Radiomics 추출 설정
     # PyRadiomics 의 resampledPixelSpacing 은 [x, y, z] 순서 (nnUNet plans 의 [z, y, x] 와 반대).
     # in-plane 값은 이 코호트의 segmentation 에 쓴 nnU-Net planner 가 결정한 spacing 이고,
     # z 는 전 증례 3.0 mm 로 동일해 보간 오차만 늘리므로 원본을 유지한다.
-    RESAMPLED_SPACING = [0.3828125, 0.3828125, 3.0]   # None 이면 리샘플링 미적용
+    RESAMPLED_SPACING = [0.3798828125, 0.3798828125, 3.0]   # None 이면 리샘플링 미적용
     RESAMPLE_INTERPOLATOR = 'sitkLinear'              # 석회화 경계에서 B-spline 은 overshoot 을 만든다
 
     # Dilation 설정
