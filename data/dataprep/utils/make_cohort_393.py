@@ -167,31 +167,37 @@ def cohort_table(cohort):
     return table.reset_index(drop=True)
 
 
-def build_dataset(cohort, source_dir, dest_dir):
-    """영상 전부와 GT 보유분의 마스크를 파일명 그대로 hard link 한다.
+def link_files(sources, dest_dir):
+    """`{하위 폴더: {파일명: 원천 경로}}` 를 dest_dir 아래에 hard link 한다.
 
-    다른 파일이 이미 같은 이름으로 있거나 코호트 밖 파일이 남아 있으면 중단한다 — 이전 빌드와 섞이지 않게 한다.
+    다른 파일이 이미 같은 이름으로 있거나 목록 밖 파일이 남아 있으면 중단한다 — 이전 빌드와 섞이지 않게 한다.
     """
-    source_dir, dest_dir = Path(source_dir), Path(dest_dir)
-    expected = {sub: set() for sub in ('imagesTr', 'imagesVal', 'labelsTr', 'labelsVal')}
-    for sub in expected:
+    dest_dir = Path(dest_dir)
+    for sub, files in sources.items():
         (dest_dir / sub).mkdir(parents=True, exist_ok=True)
-    for row in cohort.itertuples():
-        targets = [(image_subdir(row.split), row.new_img_file)]
-        if row.has_gt:
-            targets.append((label_subdir(row.split), row.new_label_file))
-        for sub, name in targets:
-            src, dst = source_dir / sub / name, dest_dir / sub / name
-            expected[sub].add(name)
+        for name, src in files.items():
+            dst = dest_dir / sub / name
             if dst.exists():
                 if not os.path.samefile(src, dst):
                     raise VerificationError(f"원천과 다른 파일이 이미 있다: {dst}")
                 continue
             os.link(src, dst)
-    for sub, names in expected.items():
         present = set(os.listdir(dest_dir / sub))
-        if present != names:
-            raise VerificationError(f"{sub}: 코호트 밖 {sorted(present - names)[:3]} · 누락 {sorted(names - present)[:3]}")
+        if present != set(files):
+            raise VerificationError(f"{sub}: 목록 밖 {sorted(present - set(files))[:3]} · 누락 {sorted(set(files) - present)[:3]}")
+
+
+def build_dataset(cohort, source_dir, dest_dir):
+    """영상 전부와 GT 보유분의 마스크를 파일명 그대로 hard link 한다."""
+    source_dir = Path(source_dir)
+    sources = {sub: {} for sub in ('imagesTr', 'imagesVal', 'labelsTr', 'labelsVal')}
+    for row in cohort.itertuples():
+        targets = [(image_subdir(row.split), row.new_img_file)]
+        if row.has_gt:
+            targets.append((label_subdir(row.split), row.new_label_file))
+        for sub, name in targets:
+            sources[sub][name] = source_dir / sub / name
+    link_files(sources, dest_dir)
 
 
 def report(info, cohort, excluded, seed):
