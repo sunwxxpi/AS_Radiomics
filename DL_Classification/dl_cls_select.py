@@ -84,7 +84,8 @@ def main():
     out_path = os.path.join(out_dir, f'{args.name}.csv')
     table.to_csv(out_path, index=False)
 
-    print(table.to_string(index=False, float_format=lambda value: f'{value:.4f}'))
+    print(table.to_string(index=False, formatters={'lr': '{:g}'.format, 'backbone_lr_ratio': '{:g}'.format,
+                                                   'macro_auroc': '{:.4f}'.format}))
     gap = table['macro_auroc'].max() - table['macro_auroc'].mean()
     print(f"후보 {len(table)}개, 고른 후보 {chosen}, 최댓값 − 후보 평균 {gap:.4f}")
     print(f"✓ 저장: {out_path}")
