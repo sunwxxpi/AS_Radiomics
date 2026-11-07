@@ -1,3 +1,4 @@
+import fcntl
 import os
 import random
 import math
@@ -8,7 +9,6 @@ import torch
 import torch.nn as nn
 import dl_cls_dataset
 from tqdm import tqdm
-from sklearn.model_selection import StratifiedKFold
 from torch.utils.data import DataLoader, Subset, SubsetRandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from monai.data import worker_init_fn
@@ -53,10 +53,43 @@ def save_results(model_save_path, filename, epoch, loss, val_acc, f1score, auc, 
         f.write('Loss: %f, Acc: %f, F1 Score: %f, AUC: %f, Spe: %f, Sen: %f, Pre: %f' % (loss, val_acc, f1score, auc, spe, sen, pre))
 
 
+def cohort_fold_splits(dataset, cohort_csv, n_folds):
+    """development 케이스의 fold 를 `cohort.csv` 에서 읽어 fold 1..n_folds 순서의 `(train_idx, val_idx)` 로 돌려준다.
+
+    분할 학습과 같은 환자 그룹 fold 라야 예측 마스크를 낸 fold 모델과 분류 검증 fold 의 경계가 맞는다.
+    케이스 집합 · 중증도 · fold 번호가 하나라도 cohort 와 어긋나면 멈춘다.
+    """
+    cohort = pd.read_csv(cohort_csv, dtype={'patient_id': str})
+    development = cohort[cohort['split'] == 'train']
+    fold_of = dict(zip(development['new_img_file'], development['fold'].astype(int)))
+    severity_of = dict(zip(development['new_img_file'], development['severity']))
+
+    files = [os.path.basename(path) for path in dataset.image_files]
+    only_in_dataset = sorted(set(files) - set(fold_of))
+    only_in_cohort = sorted(set(fold_of) - set(files))
+    if only_in_dataset or only_in_cohort:
+        raise ValueError(
+            f"{cohort_csv} 의 development 와 데이터셋 케이스가 다르다 "
+            f"(데이터셋에만 {len(only_in_dataset)}건 {only_in_dataset[:5]}, cohort 에만 {len(only_in_cohort)}건 {only_in_cohort[:5]})"
+        )
+
+    relabeled = [f"{name}: 데이터셋 {label} vs cohort {severity_of[name]}"
+                 for name, label in zip(files, dataset.labels) if label != severity_of[name]]
+    if relabeled:
+        raise ValueError(f"{cohort_csv} 와 중증도가 다른 케이스 {len(relabeled)}건: {relabeled[:5]}")
+
+    folds = np.array([fold_of[name] for name in files])
+    expected = list(range(1, n_folds + 1))
+    if sorted(set(folds.tolist())) != expected:
+        raise ValueError(f"{cohort_csv} 의 fold 번호 {sorted(set(folds.tolist()))} 가 {expected} 와 다르다")
+
+    return [(np.flatnonzero(folds != fold), np.flatnonzero(folds == fold)) for fold in expected]
+
+
 def check_fold_assignment_match(recorded, assignment, csv_path):
     """지금 계산한 fold 배정이 기록해 둔 배정과 같은지 본다.
 
-    데이터 파일이 하나만 늘거나 줄어도 배정이 통째로 바뀌어, 재사용한 옛 가중치는 자기가 학습에 쓴 케이스를 검증으로 받는다.
+    `cohort.csv` 의 fold 가 바뀌면, 재사용한 옛 가중치는 자기가 학습에 쓴 케이스를 검증으로 받는다.
     그러면 OOF embedding 이 조용히 샌다.
     """
     absent = sorted({'patient_id', 'fold'} - set(recorded.columns))
@@ -86,7 +119,7 @@ def save_fold_assignment(dataset, splits, save_path, require_match=False):
     """5-fold 배정을 `patient_id` 단위로 CSV 에 남긴다.
 
     `fold` 는 그 케이스가 검증으로 들어간 fold 번호이고, fold k 의 학습셋은 `fold != k` 인 행 전부다.
-    배정이 정렬 없는 `glob` 순서에 걸려 있어 이 파일 말고는 radiomics 쪽에서 같은 분할을 재현할 길이 없다.
+    radiomics 쪽 진입점은 `cohort.csv` 가 아니라 이 파일로 분할을 재현한다.
     파일명이 규약과 어긋나거나 배정이 케이스마다 한 번씩 걸리지 않으면 GPU 시간을 쓰기 전에 멈춘다.
     `require_match` 면 이미 있는 배정과 달라도 덮어쓰기 전에 멈춘다 — 남아 있는 가중치가 어느 분할로 학습된 것인지 알 수 없게 된다.
     """
@@ -130,7 +163,10 @@ def save_fold_assignment(dataset, splits, save_path, require_match=False):
         except Exception as e:
             raise ValueError(f"{csv_path}: fold 배정 기록을 읽을 수 없다 ({e}) — 5-fold 를 다시 돌린다") from e
         check_fold_assignment_match(recorded, assignment, csv_path)
-    assignment.to_csv(csv_path, index=False)
+    # fold 를 나눠 맡은 다른 프로세스가 같은 파일을 읽는 중일 수 있다.
+    temp_path = f'{csv_path}.{os.getpid()}.tmp'
+    assignment.to_csv(temp_path, index=False)
+    os.replace(temp_path, csv_path)
     counts = assignment['fold'].value_counts().sort_index().to_dict()
     print(f"✓ fold 배정 저장: {csv_path} (fold 별 검증 건수 {counts})")
     return assignment
@@ -140,7 +176,7 @@ def save_fold_assignment(dataset, splits, save_path, require_match=False):
 ARG_COLUMN_PREFIX = 'arg_'
 
 # 단계마다 정당하게 달라지는 인자와 load_config 가 이미 Config 와 맞춰 둔 경로 인자. 나머지 학습 인자는 전부 기록하고 견준다.
-UNCOMPARED_ARG_KEYS = ('stage', 'resume', 'enable_cam', 'save_model', 'model_path', 'writer_comment')
+UNCOMPARED_ARG_KEYS = ('stage', 'resume', 'folds', 'enable_cam', 'save_model', 'model_path', 'writer_comment')
 
 
 def compared_arg_keys(config):
@@ -202,15 +238,26 @@ def save_fold_best_epochs(fold_best, save_path, config):
 
     refit 종료 epoch 이 이 값들의 중앙값이라 `--stage refit` 로 따로 돌릴 때는 이 파일이 유일한 근거다.
     fold 하나가 끝날 때마다 다시 써서 중간에 죽어도 앞선 fold 의 기록이 남는다.
+    `--folds` 로 fold 를 나눠 맡은 프로세스들이 같은 파일을 쓰므로, 잠금 아래에서 지금 파일을 다시 읽어 남의 fold 기록을 이어 붙인다.
     """
-    frame = pd.DataFrame(fold_best).sort_values('fold', ignore_index=True)
-    for key in compared_arg_keys(config):
-        frame[ARG_COLUMN_PREFIX + key] = str(getattr(config, key))
-
     os.makedirs(save_path, exist_ok=True)
     csv_path = os.path.join(save_path, 'fold_best_epochs.csv')
-    frame.to_csv(csv_path, index=False)
-    print(f"✓ fold best epoch 저장: {csv_path} ({frame['best_epoch'].tolist()})")
+    with open(csv_path + '.lock', 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        recorded_folds = {}
+        if os.path.exists(csv_path):
+            recorded = pd.read_csv(csv_path)
+            check_training_args(recorded, config, csv_path)
+            recorded_folds = {int(row['fold']): row for _, row in recorded.iterrows()}
+
+        frame = pd.DataFrame(merge_recorded_folds(fold_best, recorded_folds, config)).sort_values('fold', ignore_index=True)
+        for key in compared_arg_keys(config):
+            frame[ARG_COLUMN_PREFIX + key] = str(getattr(config, key))
+
+        temp_path = f'{csv_path}.{os.getpid()}.tmp'
+        frame.to_csv(temp_path, index=False)
+        os.replace(temp_path, csv_path)
+    print(f"✓ fold best epoch 저장: {csv_path} (fold {frame['fold'].tolist()}, best epoch {frame['best_epoch'].tolist()})")
     return frame
 
 
@@ -629,8 +676,6 @@ if __name__ == '__main__':
                 f"경로가 전부 상대경로라 저장소 루트에서 실행해야 한다"
             )
 
-    cv = StratifiedKFold(n_splits=args.fold, random_state=42, shuffle=True)
-
     # AS Train 데이터셋 로드 (분할 설정 적용)
     print("AS Train 데이터셋 로딩...")
     train_set, label_to_idx, _, unique_labels = dl_cls_dataset.get_as_dataset(
@@ -667,10 +712,13 @@ if __name__ == '__main__':
 
     if args.stage in ('all', 'folds'):
         recorded_folds = {}
-        if args.resume and os.path.exists(os.path.join(args_path, 'fold_best_epochs.csv')):
-            # 중간에 죽은 뒤 이어 돌리는 자리라 일부 fold 만 적힌 기록도 받는다.
+        if os.path.exists(os.path.join(args_path, 'fold_best_epochs.csv')):
+            # 다른 인자로 남은 기록이면 fold 하나를 다 돈 뒤 저장할 때가 아니라 GPU 시간을 쓰기 전에 멈춘다.
+            # 중간에 죽은 뒤 이어 돌리거나 fold 를 나눠 도는 자리라 일부 fold 만 적힌 기록도 받는다.
             recorded = load_fold_best_epochs(args_path, args, require_all_folds=False)
-            recorded_folds = {int(row['fold']): row for _, row in recorded.iterrows()}
+            if args.resume:
+                recorded_folds = {int(row['fold']): row for _, row in recorded.iterrows()}
+        if args.resume:
             assignment_path = os.path.join(args_path, 'cls_fold_assignment.csv')
             if not os.path.exists(assignment_path):
                 raise FileNotFoundError(
@@ -678,13 +726,14 @@ if __name__ == '__main__':
                     f"재사용할 가중치가 어느 분할로 학습된 것인지 확인할 수 없으니 --resume 없이 다시 돌린다"
                 )
 
-        train_labels = [train_set[i]['labels'] for i in range(len(train_set))]
-        splits = list(cv.split(train_set, train_labels))
+        splits = cohort_fold_splits(train_set, Config.COHORT_CSV, args.fold)
         # 옛 가중치가 남은 채 배정만 새로 쓰이면 그 fold 모델이 자기가 학습에 쓴 케이스를 검증으로 배정받는다.
         kept_weights = any(os.path.exists(fold_weight_path(args, fold)) for fold in range(1, args.fold + 1))
         save_fold_assignment(train_set, splits, args_path, require_match=args.resume or kept_weights)
 
         for fold, (train_idx, val_idx) in enumerate(splits, start=1):
+            if fold not in args.folds:
+                continue
             # fold 마다 같은 자리에서 시작한다. 전역 RNG 를 이어받으면 앞 fold 가 난수를 몇 번 뽑았는지에 초기 가중치가 걸린다.
             seed_torch(42 + fold)
             print(f"\nCross Validation Fold {fold}")
@@ -705,9 +754,9 @@ if __name__ == '__main__':
 
             best_epoch, best_val_loss = train(args, train_loader, val_loader, fold)
             fold_best.append({'fold': fold, 'best_epoch': best_epoch, 'best_val_loss': best_val_loss})
-            save_fold_best_epochs(merge_recorded_folds(fold_best, recorded_folds, args), args_path, args)
+            save_fold_best_epochs(fold_best, args_path, args)
 
-        save_fold_best_epochs(merge_recorded_folds(fold_best, recorded_folds, args), args_path, args)
+        save_fold_best_epochs(fold_best, args_path, args)
 
     if args.stage in ('all', 'refit'):
         best_epochs = ([row['best_epoch'] for row in fold_best] if fold_best
@@ -718,7 +767,7 @@ if __name__ == '__main__':
         # fold 가 쓰고 남긴 전역 RNG 를 이어받지 않는다. `--stage all` 의 refit 과 `--stage refit` 단독이 같은 초기 가중치에서 시작해야 한다.
         seed_torch(42)
 
-        # 증강은 fold 학습과 같게 두고 sampler 만 뗀다. 322 전체가 매 epoch 한 번씩 들어간다.
+        # 증강은 fold 학습과 같게 두고 sampler 만 뗀다. development 전체가 매 epoch 한 번씩 들어간다.
         refit_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True, num_workers=6,
                                   worker_init_fn=worker_init_fn)
         refit(args, refit_loader, end_epoch)

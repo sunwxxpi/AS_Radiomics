@@ -6,7 +6,7 @@ current_dir = os.path.dirname(os.path.abspath(__file__))
 parent_dir = os.path.dirname(current_dir)
 sys.path.append(parent_dir)
 
-from config import Config
+from config import Config, dl_search_tag
 
 DL_RESULTS_DIR = './DL_Classification/results'
 
@@ -67,6 +67,8 @@ def load_config():
                             "development: fold 모델이 자기 held-out development fold 만 추론한다 (평가 전용)")
     parser.add_argument('--resume', action='store_true',
                        help="fold_best_epochs.csv 에 기록이 있고 best_model.pth 도 있는 fold 는 다시 돌리지 않고 기록된 값을 쓴다")
+    parser.add_argument('--folds', type=int, nargs='+', default=None,
+                       help="--stage folds 에서 이 fold 만 학습한다. 나머지 fold 는 같은 설정의 다른 프로세스가 맡는다")
     parser.add_argument('--log_step', type=int, default=1)
 
     # MODEL TYPE SELECTION
@@ -85,11 +87,11 @@ def load_config():
     parser.add_argument('--loss_function', type=str, default='CE')
     parser.add_argument('--optimizer', type=str, default='AdamW', choices=['SGD', 'Adam', 'AdamW'])
     parser.add_argument('--scheduler', type=str, default='cosine', choices=['cosine', 'step'])
-    parser.add_argument('--lr', type=float, default=5e-5)
-    
+    parser.add_argument('--lr', type=float, default=Config.DL_LR)
+
     parser.add_argument('--head_warmup_lr', type=float, default=1e-7)
     parser.add_argument('--head_warmup_epochs', type=int, default=0)
-    parser.add_argument('--backbone_lr_ratio', type=float, default=1.0)
+    parser.add_argument('--backbone_lr_ratio', type=float, default=Config.DL_BACKBONE_LR_RATIO)
     
     parser.add_argument('--warmup_epochs', type=int, default=10)
     parser.add_argument('--warmup_decay', type=float, default=0.01)
@@ -102,11 +104,22 @@ def load_config():
     
     config.img_size = parse_img_size(config.img_size)
 
-    # 산출물 경로의 이름은 radiomics 파이프라인이 읽는 값 하나로만 정한다.
-    config.writer_comment = Config.DL_COMMENT_WRITER
+    # 탐색 후보마다 산출물 자리가 갈리게 lr 과 backbone 배율을 경로 이름에 넣는다. radiomics 파이프라인은 Config 의 설정 경로를 읽는다.
+    config.writer_comment = f'{Config.DL_COMMENT_WRITER_BASE}_{dl_search_tag(config.lr, config.backbone_lr_ratio)}'
 
     if config.stage == 'refit' and config.resume:
         raise ValueError("--stage refit 은 fold 학습을 안 해 --resume 이 할 일이 없다: --stage all 이나 --stage folds 로 돌린다")
+
+    all_folds = list(range(1, config.fold + 1))
+    if config.folds is None:
+        config.folds = all_folds
+    else:
+        # refit 종료 epoch 은 다섯 fold 의 best epoch 이 다 있어야 정해진다.
+        if config.stage != 'folds':
+            raise ValueError(f"--folds 는 --stage folds 에서만 쓴다 (지금 --stage {config.stage})")
+        if len(set(config.folds)) != len(config.folds) or not set(config.folds) <= set(all_folds):
+            raise ValueError(f"--folds {config.folds} 는 {all_folds} 안의 서로 다른 값이어야 한다")
+        config.folds = sorted(config.folds)
 
     # 학습·평가는 여기 값으로 경로와 분할을 정하고 radiomics 파이프라인은 Config 를 읽는다.
     # 어긋나면 writer_comment 가 같아 같은 자리에 다른 분할·다른 fold 수로 학습한 가중치를 덮어쓴다.

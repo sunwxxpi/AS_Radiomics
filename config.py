@@ -1,12 +1,20 @@
 import os
 import datetime
 
+
+def dl_search_tag(lr, backbone_lr_ratio):
+    """DL 팔 탐색 설정 하나를 가리키는 경로 태그"""
+    return f'lr{lr:g}_bb{backbone_lr_ratio:g}'
+
+
 class Config:
     """프로젝트 설정을 관리하는 클래스"""
     
     # 경로 설정
-    BASE_DIR = './data/datasets/Dataset004_mix_KUDH0467rm_cropped'
+    BASE_DIR = './data/datasets/Dataset005_pred_cropped'
     LABEL_FILE = './data/AS_CRF.csv'
+    # 케이스와 development fold 의 정본. 분할 학습과 분류가 이 fold 한 벌을 같이 쓴다.
+    COHORT_CSV = './data/datasets/Dataset005_gt/cohort.csv'
     BASE_OUTPUT_DIR = './classification_runs'
     # 실행마다 새로 생기는 결과와 달리 뒤 단계가 전부 입력으로 읽는 산출물이라 출력 루트 밖에 둔다.
     EXTRACTED_FEATURES_DIR = './extracted_features'
@@ -49,7 +57,11 @@ class Config:
     DL_NUM_FOLDS = 5                    # DL cross-fitting fold 수. dl_cls_train.py 의 --fold 가 다른 값이면 시작 전에 멈춘다
     # 옛 split 으로 학습한 산출물과 가중치 경로가 겹치지 않게 데이터셋 이름을 붙인다.
     DL_DATASET_TAG = os.path.basename(os.path.normpath(BASE_DIR))
-    DL_COMMENT_WRITER = f'{DL_MODEL_TYPE}_{IMG_SIZE_DEPTH}_{IMG_SIZE_HEIGHT}_{IMG_SIZE_WIDTH}_{DL_DATASET_TAG}'
+    DL_COMMENT_WRITER_BASE = f'{DL_MODEL_TYPE}_{IMG_SIZE_DEPTH}_{IMG_SIZE_HEIGHT}_{IMG_SIZE_WIDTH}_{DL_DATASET_TAG}'
+    # 뒤 단계가 가중치 · 확률을 읽는 DL 팔 설정. 탐색 후보마다 경로가 갈려 서로 덮어쓰지 않는다.
+    DL_LR = 5e-5
+    DL_BACKBONE_LR_RATIO = 1.0
+    DL_COMMENT_WRITER = f'{DL_COMMENT_WRITER_BASE}_{dl_search_tag(DL_LR, DL_BACKBONE_LR_RATIO)}'
     # DL 학습이 가중치를 저장하는 곳과 파이프라인이 읽는 곳이 갈리지 않게 한 자리에서 정한다.
     DL_WEIGHTS_ROOT = './DL_Classification/weights'
     
@@ -94,7 +106,7 @@ class Config:
 
     @classmethod
     def get_dl_refit_model_path(cls):
-        """development 322 전체로 다시 학습한 가중치 경로.
+        """development 전체로 다시 학습한 가중치 경로.
 
         test 추론과 test 행 embedding 은 이 하나만 쓴다. development 행은 그 케이스를 학습에 안 쓴 fold 모델로 뽑는다.
         """
