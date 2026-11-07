@@ -1,4 +1,4 @@
-"""cropped 2벌 생성 — 팔마다 자기 마스크의 weighted centroid 로 창을 잡아 영상과 마스크를 함께 자른다.
+"""cropped 2벌 생성 — 팔마다 자기 마스크의 centroid(창이 비면 최대 연결성분)로 창을 잡아 영상과 마스크를 함께 자른다.
 
 두 팔에 같은 창을 쓰면 crop 영상이 바이트 동일이 되어 deep feature 가 마스크 출처에 반응하지 않는다.
 crop 후에도 원본 affine 을 그대로 두므로 (crop_avc.py 와 동일) 영상과 마스크를 다른 창에서 조합해도
@@ -12,6 +12,7 @@ import sys
 import nibabel as nib
 import numpy as np
 import pandas as pd
+from scipy import ndimage
 import SimpleITK as sitk
 from tqdm import tqdm
 
@@ -26,20 +27,20 @@ CASE_COLUMNS = ['patient_id', 'severity', 'split', 'has_gt', 'new_img_file', 'ne
 WINDOW_CSV = 'crop_window.csv'
 
 ARMS = {
-    'pred': {'source': 'Dataset004_mix_KUDH0467rm', 'dest': 'Dataset004_mix_KUDH0467rm_cropped',
-             'cases_csv': 'fold_assignment.csv', 'only_with_gt': False, 'n_case': 405},
-    'gt': {'source': 'Dataset004_gt', 'dest': 'Dataset004_gt_cropped',
-           'cases_csv': 'Dataset004_info.csv', 'only_with_gt': True, 'n_case': 250},
+    'pred': {'source': 'Dataset005_pred', 'dest': 'Dataset005_pred_cropped',
+             'cases_csv': 'cohort.csv', 'only_with_gt': False, 'n_case': 393},
+    'gt': {'source': 'Dataset005_gt', 'dest': 'Dataset005_gt_cropped',
+           'cases_csv': 'cohort.csv', 'only_with_gt': True, 'n_case': 249},
 }
-# 5-a 실측. 원본 마스크가 1~7복셀이라 리샘플링 뒤 차원이 무너지는 케이스들이고 전부 train 이다.
-EXPECTED_RADIOMICS_FAILURES = {
-    'pred': {'KUDH0694'},
-    'gt': {'KUDH0662', 'KUDH0694', 'KUDH0713', 'KUDH0817', 'KUDH0875'},
+# 4단계 실측. 마스크가 1–2복셀뿐이라 리샘플링 뒤 점 · 선으로 무너져 1회 팽창본에서 radiomics 가 나오는 케이스다.
+EXPECTED_DILATION_RESCUES = {
+    'pred': {'KUDH0290', 'KUDH0612', 'KUDH0772'},
+    'gt': {'KUDH0713', 'KUDH0875'},
 }
 
 
 def load_cases(arm, source_dir):
-    """팔이 자를 케이스 목록. GT 팔은 라벨이 있는 250건뿐이라 이미지도 그만큼만 만든다."""
+    """팔이 자를 케이스 목록. GT 팔은 라벨이 있는 249건뿐이라 이미지도 그만큼만 만든다."""
     frame = pd.read_csv(os.path.join(source_dir, arm['cases_csv']))
     if arm['only_with_gt']:
         frame = frame[frame['has_gt']]
@@ -78,6 +79,20 @@ def compute_window(mask, image_shape, crop_size):
     return centroid, start, end, adjusted
 
 
+def choose_window(mask, image_shape, crop_size):
+    """무게중심 창에 마스크가 한 복셀도 없으면 최대 연결성분(26-연결)의 창으로 옮긴다.
+
+    흩어진 예측은 무게중심이 덩어리 사이 빈 곳에 떨어져 crop 마스크가 비고, 빈 마스크는 radiomics 를 낼 수 없다.
+    """
+    centroid, start, end, adjusted = compute_window(mask, image_shape, crop_size)
+    window = tuple(slice(start[i], end[i]) for i in range(3))
+    if not mask.any() or mask[window].any():
+        return centroid, start, end, adjusted, 'centroid'
+    labels, _ = ndimage.label(mask, structure=np.ones((3, 3, 3)))
+    largest = labels == np.argmax(np.bincount(labels.ravel())[1:]) + 1
+    return (*compute_window(largest, image_shape, crop_size), 'largest_component')
+
+
 def crop_case(row, source_dir, crop_size):
     """영상·마스크를 같은 창으로 자른 결과와 창 정보"""
     img_path = os.path.join(source_dir, image_subdir(row['split']), row['new_img_file'])
@@ -88,7 +103,7 @@ def crop_case(row, source_dir, crop_size):
         raise VerificationError(f"{row['patient_id']}: 영상 {image.shape} 마스크 {label.shape}")
 
     mask = label == 1
-    centroid, start, end, adjusted = compute_window(mask, image.shape, crop_size)
+    centroid, start, end, adjusted, basis = choose_window(mask, image.shape, crop_size)
     window = tuple(slice(start[i], end[i]) for i in range(3))
     cropped_image, cropped_label = image[window], label[window]
 
@@ -98,7 +113,7 @@ def crop_case(row, source_dir, crop_size):
         'patient_id': row['patient_id'], 'severity': row['severity'], 'split': row['split'],
         'has_gt': row['has_gt'],
         'new_img_file': row['new_img_file'], 'new_label_file': row['new_label_file'],
-        'source_empty': n_source == 0, 'boundary_adjusted': adjusted,
+        'source_empty': n_source == 0, 'window_basis': basis, 'boundary_adjusted': adjusted,
         'n_voxel_source': n_source, 'n_voxel_cropped': n_cropped,
         'voxel_loss_ratio': 0.0 if n_source == 0 else (n_source - n_cropped) / n_source,
         'fully_contained': n_source > 0 and n_cropped == n_source,
@@ -202,35 +217,40 @@ def verify_masks(cases, dest_dir):
     print(f"검증 통과 (c): 빈 마스크 0건, 라벨값 ⊆ {{0,1}}")
 
 
-def verify_radiomics(cases, dest_dir, expected_failures):
-    """crop 후 PyRadiomics 통과 여부. 개수·바이트 검증으로는 안 걸리는 실패가 여기서만 드러난다."""
+def verify_radiomics(cases, dest_dir, expected_rescues):
+    """특징 추출과 같은 경로(축퇴 마스크 팽창 재시도 포함)로 전 케이스의 radiomics 가 나오는지 확인한다.
+
+    개수·바이트 검증으로는 안 걸리는 실패가 여기서만 드러난다. 재시도해도 실패하는 케이스가 하나라도 있으면 멈춘다.
+    팽창본으로 추출된 케이스의 patient_id 집합을 돌려준다.
+    """
     sys.path.insert(0, REPO_ROOT)
     from config import Config
     from trainer.features_extractor import RadiomicsExtractor
 
     extractor = RadiomicsExtractor(resampled_spacing=Config.RESAMPLED_SPACING,
-                                   resample_interpolator=Config.RESAMPLE_INTERPOLATOR)
-    failures = {}
-    for _, row in tqdm(cases.iterrows(), total=len(cases), desc='radiomics', unit='건'):
-        paths = (os.path.join(dest_dir, image_subdir(row['split']), row['new_img_file']),
-                 os.path.join(dest_dir, label_subdir(row['split']), row['new_label_file']))
-        try:
-            extractor.extractor.execute(*paths, label=1)
-        except Exception as error:
-            failures[row['patient_id']] = (row['split'], f'{type(error).__name__}: {error}')
+                                   resample_interpolator=Config.RESAMPLE_INTERPOLATOR,
+                                   degenerate_dilation_iterations=Config.DEGENERATE_MASK_DILATION_ITERATIONS)
+    patient_of = {row['new_label_file'].removesuffix('.nii.gz'): row['patient_id'] for _, row in cases.iterrows()}
+    severity = dict(zip(cases['patient_id'], cases['severity']))
+    extracted = set()
+    for split in sorted(set(cases['split'])):
+        frame = extractor.extract_radiomics_features_for_set(
+            os.path.join(dest_dir, image_subdir(split)), os.path.join(dest_dir, label_subdir(split)),
+            image_subdir(split), severity)
+        extracted |= {patient_of[case_id] for case_id in frame.get('case_id', [])}
 
-    for patient_id, (split, message) in sorted(failures.items()):
-        print(f"  실패 {patient_id} ({split}): {message}")
-
-    test_failures = sorted(p for p, (split, _) in failures.items() if split == 'val')
-    if test_failures:
-        raise VerificationError(f"test 케이스가 PyRadiomics 를 통과하지 못했다: {test_failures}")
-    if set(failures) != expected_failures:
-        print(f"  경고: 실패 목록이 5-a 실측과 다르다 "
-              f"(초과 {sorted(set(failures) - expected_failures)}, "
-              f"누락 {sorted(expected_failures - set(failures))})")
-    print(f"검증 통과 (d): test 전원 통과, train 실패 {len(failures)}건")
-    return failures
+    failures = sorted(set(cases['patient_id']) - extracted)
+    if failures:
+        raise VerificationError(f"팽창 재시도 뒤에도 radiomics 가 나오지 않았다: {failures}")
+    rescued = {patient_of[case_id] for case_id in extractor.dilation_rescued_cases}
+    if rescued != expected_rescues:
+        print(f"  경고: 팽창본 목록이 EXPECTED_DILATION_RESCUES 와 다르다 "
+              f"(초과 {sorted(rescued - expected_rescues)}, 누락 {sorted(expected_rescues - rescued)})")
+    split_of = dict(zip(cases['patient_id'], cases['split']))
+    n_test = sum(split_of[p] == 'val' for p in rescued)
+    print(f"검증 통과 (d): {len(cases)}건 전부 radiomics 추출, 팽창본 {len(rescued)}건 "
+          f"(train {len(rescued) - n_test} / val {n_test})")
+    return rescued
 
 
 def report(windows, crop_size):
@@ -240,6 +260,7 @@ def report(windows, crop_size):
     print(f"  복셀 손실 중앙값 {windows['voxel_loss_ratio'].median() * 100:.2f}%,"
           f" 최대 {windows['voxel_loss_ratio'].max() * 100:.1f}%")
     print(f"  경계 조정: {int(windows['boundary_adjusted'].sum())}건")
+    print(f"  최대 연결성분으로 옮긴 창: {int((windows['window_basis'] == 'largest_component').sum())}건")
 
     shapes = windows[[f'cropped_shape_{n}' for n in 'xyz']]
     undersized = windows[(shapes != list(crop_size)).any(axis=1)]
@@ -277,7 +298,7 @@ def process(name, arm, datasets_dir, crop_size, dry_run, force):
     verify_counts(cases, dest_dir)
     verify_same_window(cases, windows, source_dir, dest_dir, crop_size)
     verify_masks(cases, dest_dir)
-    verify_radiomics(cases, dest_dir, EXPECTED_RADIOMICS_FAILURES[name])
+    verify_radiomics(cases, dest_dir, EXPECTED_DILATION_RESCUES[name])
 
 
 def main():
