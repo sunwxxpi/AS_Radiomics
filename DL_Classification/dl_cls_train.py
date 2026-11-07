@@ -702,9 +702,10 @@ if __name__ == '__main__':
     print(vars(args))
     args_path = os.path.join(args.model_path, args.writer_comment)
 
-    if not os.path.exists(args_path):
-        os.makedirs(args_path)
-    with open(os.path.join(args_path, f'model_info_{args.stage}.txt'), 'w') as f:
+    # fold 를 나눠 맡은 프로세스들이 같은 설정 디렉토리를 동시에 만든다.
+    os.makedirs(args_path, exist_ok=True)
+    folds_suffix = '' if args.folds == list(range(1, args.fold + 1)) else '_' + '-'.join(map(str, args.folds))
+    with open(os.path.join(args_path, f'model_info_{args.stage}{folds_suffix}.txt'), 'w') as f:
         f.write(str(vars(args)))
 
     print("START TRAINING")
@@ -718,13 +719,12 @@ if __name__ == '__main__':
             recorded = load_fold_best_epochs(args_path, args, require_all_folds=False)
             if args.resume:
                 recorded_folds = {int(row['fold']): row for _, row in recorded.iterrows()}
-        if args.resume:
-            assignment_path = os.path.join(args_path, 'cls_fold_assignment.csv')
-            if not os.path.exists(assignment_path):
-                raise FileNotFoundError(
-                    f"fold 배정 기록이 없다: {assignment_path} — "
-                    f"재사용할 가중치가 어느 분할로 학습된 것인지 확인할 수 없으니 --resume 없이 다시 돌린다"
-                )
+                assignment_path = os.path.join(args_path, 'cls_fold_assignment.csv')
+                if not os.path.exists(assignment_path):
+                    raise FileNotFoundError(
+                        f"fold 배정 기록이 없다: {assignment_path} — "
+                        f"재사용할 가중치가 어느 분할로 학습된 것인지 확인할 수 없으니 --resume 없이 다시 돌린다"
+                    )
 
         splits = cohort_fold_splits(train_set, Config.COHORT_CSV, args.fold)
         # 옛 가중치가 남은 채 배정만 새로 쓰이면 그 fold 모델이 자기가 학습에 쓴 케이스를 검증으로 배정받는다.
