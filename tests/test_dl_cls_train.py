@@ -9,9 +9,11 @@ import unittest
 from unittest import mock
 
 import pandas as pd
+import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'DL_Classification'))
 import dl_cls_config
+import dl_cls_train
 from dl_cls_train import cohort_fold_splits, save_fold_best_epochs
 from config import Config
 
@@ -125,6 +127,61 @@ class LoadConfigTests(unittest.TestCase):
             self.parse('--stage', 'folds', '--folds', str(Config.DL_NUM_FOLDS + 1))
         with self.assertRaises(ValueError):
             self.parse('--stage', 'folds', '--folds', '1', '1')
+
+
+class TinyClassifier(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.backbone = torch.nn.Linear(2, 2)
+        self.classifier = torch.nn.Linear(2, 3)
+
+
+class RefitScheduleTests(unittest.TestCase):
+    """refit 은 fold 학습의 학습률 곡선을 그대로 따라가다 종료 epoch 에서 멈춘다."""
+
+    def config(self, model_path):
+        return SimpleNamespace(head_warmup_epochs=0, warmup_epochs=10, warmup_decay=0.01, min_lr=1e-8, lr=1e-4,
+                               backbone_lr_ratio=1.0, scheduler='cosine', optimizer='AdamW', epochs=150, num_classes=3,
+                               loss_function='CE', writer_comment='t', model_path=model_path, save_model=False)
+
+    @staticmethod
+    def lrs(optimizer, scheduler, epochs):
+        values = []
+        for _ in range(epochs):
+            values.append(optimizer.param_groups[1]['lr'])
+            scheduler.step()
+        return values
+
+    def run_refit(self, config, end_epoch):
+        recorded = {}
+
+        def fake_train_phase(config, model, train_loader, val_loader, criterion, optimizer, scheduler, writer, name,
+                             phase, start_epoch, end_epoch):
+            recorded['lrs'] = self.lrs(optimizer, scheduler, end_epoch - start_epoch + 1)
+            return model
+
+        with mock.patch.object(dl_cls_train, 'create_model', return_value=TinyClassifier()), \
+                mock.patch.object(dl_cls_train, 'calculate_class_weights', return_value=torch.ones(3)), \
+                mock.patch.object(dl_cls_train, 'SummaryWriter'), \
+                mock.patch.object(dl_cls_train, 'train_phase', side_effect=fake_train_phase), \
+                mock.patch('builtins.print'):
+            dl_cls_train.refit(config, SimpleNamespace(dataset=[0] * 4), end_epoch)
+        return recorded['lrs']
+
+    def test_follows_fold_schedule_up_to_end_epoch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = self.config(tmp)
+            refit_lrs = self.run_refit(config, 38)
+
+            with mock.patch('builtins.print'):
+                optimizer = dl_cls_train.setup_optimizer(TinyClassifier(), config, phase='full_training')
+            fold_scheduler = dl_cls_train.setup_scheduler(optimizer, config, phase='full_training', total_epochs=config.epochs)
+            self.assertEqual(refit_lrs, self.lrs(optimizer, fold_scheduler, 38))
+
+    def test_end_epoch_beyond_schedule_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                self.run_refit(self.config(tmp), 151)
 
 
 if __name__ == '__main__':

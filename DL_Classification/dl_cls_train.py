@@ -586,14 +586,14 @@ def train(config, train_loader, val_loader, fold):
 def refit(config, train_loader, end_epoch):
     """development 전체로 다시 학습해 test 추론에 쓸 모델 하나를 만든다.
 
-    검증 fold 가 없어 종료 epoch 을 밖에서 받고, 같은 값이 cosine 스케줄의 끝점으로도 들어가 lr 곡선이 잘리지 않는다.
+    검증 fold 가 없어 종료 epoch 을 밖에서 받는다. 학습률 곡선은 fold 학습의 `config.epochs` 짜리를 그대로 따라가다 종료 epoch 에서 멈춘다.
+    곡선을 종료 epoch 에 맞춰 줄이면 그 epoch 수를 고른 fold 학습과 다른 조건이 된다.
     클래스 가중치는 넘겨받은 loader 에서 다시 세므로 fold 가 아니라 development 전체 분포를 따른다.
     """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    warmup_span = config.head_warmup_epochs + config.warmup_epochs
-    if config.scheduler == 'cosine' and end_epoch <= warmup_span:
-        raise ValueError(f"refit 종료 epoch {end_epoch} 이 warmup 구간 {warmup_span} 을 넘지 않아 cosine 스케줄이 성립하지 않는다")
+    if end_epoch > config.epochs:
+        raise ValueError(f"refit 종료 epoch {end_epoch} 이 fold 학습의 스케줄 길이 {config.epochs} 를 넘는다")
 
     # MODEL
     model = create_model(config)
@@ -632,7 +632,7 @@ def refit(config, train_loader, end_epoch):
 
     # PHASE 2: Full Model Training
     full_optimizer = setup_optimizer(model, config, phase='full_training')
-    full_scheduler = setup_scheduler(full_optimizer, config, phase='full_training', total_epochs=end_epoch)
+    full_scheduler = setup_scheduler(full_optimizer, config, phase='full_training', total_epochs=config.epochs)
 
     model = train_phase(
         config, model, train_loader, None, criterion,
