@@ -59,7 +59,7 @@ class Config:
     DL_DATASET_TAG = os.path.basename(os.path.normpath(BASE_DIR))
     DL_COMMENT_WRITER_BASE = f'{DL_MODEL_TYPE}_{IMG_SIZE_DEPTH}_{IMG_SIZE_HEIGHT}_{IMG_SIZE_WIDTH}_{DL_DATASET_TAG}'
     # 뒤 단계가 가중치 · 확률을 읽는 DL 팔 설정. 탐색 후보마다 경로가 갈려 서로 덮어쓰지 않는다.
-    DL_LR = 5e-5
+    DL_LR = 1e-4
     DL_BACKBONE_LR_RATIO = 1.0
     DL_COMMENT_WRITER = f'{DL_COMMENT_WRITER_BASE}_{dl_search_tag(DL_LR, DL_BACKBONE_LR_RATIO)}'
     # DL 학습이 가중치를 저장하는 곳과 파이프라인이 읽는 곳이 갈리지 않게 한 자리에서 정한다.
