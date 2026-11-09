@@ -237,7 +237,7 @@ class RadiomicsExtractor:
 
         `embedding_source` 는 `'oof'` 나 `'refit'`. `'oof'` 는 development 행마다 그 행을 검증으로 뺀 fold 모델을 쓰고 test 행만 refit 을 쓰는데,
         fold 모델 5개는 좌표계가 서로 달라 한 표에 섞이지 않는다 — development embedding 만으로 fold 번호가 100% 맞혀지고 융합 갈래가 무너진다.
-        `'refit'` 은 405행을 한 좌표계로 맞추는 대신 development 행이 자기 라벨을 학습에 쓴 모델에서 나온다.
+        `'refit'` 은 393행을 한 좌표계로 맞추는 대신 development 행이 자기 라벨을 학습에 쓴 모델에서 나온다.
         """
         if embedding_source not in EMBEDDING_SOURCES:
             raise ValueError(f"embedding_source 는 {sorted(EMBEDDING_SOURCES)} 중 하나여야 한다: {embedding_source}")

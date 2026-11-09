@@ -1,4 +1,4 @@
-"""fold 모델 5개로 development 322행을 전부 뽑아 bank 한 벌씩 낸다. test 는 열지 않는다.
+"""fold 모델 5개로 development 310행을 전부 뽑아 bank 한 벌씩 낸다. test 는 열지 않는다.
 
 이 npz 가 test 조건 흉내의 입력이다 — `evaluate_development.py --embedding-banks` 가 이것을 받아 그 조건의 성적을 낸다.
 fold k 모델은 fold k 를 학습에서 뺐으므로, bank k 안에서 fold k 행은 못 본 것이고 나머지는 외운 것이다.

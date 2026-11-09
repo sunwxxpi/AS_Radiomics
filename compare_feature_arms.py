@@ -1,6 +1,6 @@
 """예측 팔과 GT 팔의 특징 CSV 를 대조한다 — 짝짓기 전제와 두 팔이 공유하는 DL embedding 의 규모.
 
-`case_id` 로 바로 짝지으려면 컬럼과 test 83 의 라벨이 같아야 하고, GT development 167 이 예측 322 의 부분집합이어야 한다.
+`case_id` 로 바로 짝지으려면 컬럼과 test 83 의 라벨이 같아야 하고, GT development 166 이 예측 310 의 부분집합이어야 한다.
 crop 창이 같은 케이스는 영상이 같아 DL embedding 도 바이트 동일이 되므로, 그 수가 곧 두 팔이 radiomics 로만 갈리는 케이스 수다.
 """
 
@@ -13,11 +13,11 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
-from trainer.branches import FEATURES_CSV_NAME, dl_columns, radiomics_columns
+from trainer.branches import default_features_path, dl_columns, radiomics_columns
 
 SPLIT_LABELS = {'train': 'development', 'val': 'test'}
 CROP_WINDOW_COLUMNS = ['crop_start_x', 'crop_end_x', 'crop_start_y', 'crop_end_y', 'crop_start_z', 'crop_end_z']
-GT_DATASET_DIR = './data/datasets/Dataset004_gt_cropped'
+GT_DATASET_DIR = './data/datasets/Dataset005_gt_cropped'
 
 
 def parse_args():
@@ -25,18 +25,13 @@ def parse_args():
     parser.add_argument('--pred-dataset', default=Config.BASE_DIR, help='예측 마스크 팔 데이터셋 디렉토리')
     parser.add_argument('--gt-dataset', default=GT_DATASET_DIR, help='GT 마스크 팔 데이터셋 디렉토리')
     parser.add_argument('--pred-features', default=None,
-                        help=f'기본: {Config.EXTRACTED_FEATURES_DIR}/<모드>/<예측 팔 이름>/features.csv')
+                        help='기본: extract_features.py 가 예측 팔에서 정본 출처로 낸 CSV')
     parser.add_argument('--gt-features', default=None,
-                        help=f'기본: {Config.EXTRACTED_FEATURES_DIR}/<모드>/<GT 팔 이름>/features.csv')
+                        help='기본: extract_features.py 가 GT 팔에서 정본 출처로 낸 CSV')
     parser.add_argument('--output',
                         default=os.path.join(Config.EXTRACTED_FEATURES_DIR, Config.CLASSIFICATION_MODE, 'arm_comparison.csv'),
                         help='케이스별 대조 결과 CSV')
     return parser.parse_args()
-
-
-def default_features_path(dataset_dir):
-    return os.path.join(Config.EXTRACTED_FEATURES_DIR, Config.CLASSIFICATION_MODE,
-                        os.path.basename(os.path.normpath(dataset_dir)), FEATURES_CSV_NAME)
 
 
 def load_features(path, arm):
@@ -181,8 +176,8 @@ def report(comparison_df):
 
 def main():
     args = parse_args()
-    pred_path = args.pred_features or default_features_path(args.pred_dataset)
-    gt_path = args.gt_features or default_features_path(args.gt_dataset)
+    pred_path = args.pred_features or default_features_path(Config.CLASSIFICATION_MODE, args.pred_dataset)
+    gt_path = args.gt_features or default_features_path(Config.CLASSIFICATION_MODE, args.gt_dataset)
 
     print("--- 두 팔 특징 CSV 대조 ---")
     pred_df = load_features(pred_path, '예측')

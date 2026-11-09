@@ -1,4 +1,4 @@
-"""fold 모델 하나가 development 322행을 전부 뽑은 embedding 한 벌 — 그것이 bank 하나다.
+"""fold 모델 하나가 development 310행을 전부 뽑은 embedding 한 벌 — 그것이 bank 하나다.
 
 fold k 모델은 fold k 를 학습에서 뺐다. 그래서 bank k 안에서 학습 행(fold≠k)은 그 모델이 외운 것이고 fold k 행은 못 본 것이라,
 refit embedding 을 쓸 때의 development/test 비대칭과 구조가 같다. test 를 안 열고 test 조건의 성적을 보는 수단이 이것뿐이다.

@@ -1,6 +1,6 @@
 """마스크 출처별 특징 한 벌 추출 — radiomics + DL embedding 을 CSV 하나로 낸다.
 
-학습(`main.py`)과 분리한 이유는 GT 팔이다. 추출과 학습이 한 몸이면 GT 팔에 돌릴 때 development 167 로 분류기까지 fit 한다.
+학습(`main.py`)과 분리한 이유는 GT 팔이다. 추출과 학습이 한 몸이면 GT 팔에 돌릴 때 development 166 으로 분류기까지 fit 한다.
 DL 가중치는 예측 팔로 학습한 한 벌뿐이라 `--base-dir` 을 GT 팔로 바꿔도 그대로 쓴다.
 """
 
@@ -36,7 +36,7 @@ def parse_args():
                         choices=Config.get_available_classification_modes())
     parser.add_argument('--embedding-source', default=Config.CANONICAL_EMBEDDING_SOURCE,
                         choices=list(EMBEDDING_SOURCES),
-                        help='oof: development 행마다 그 행을 검증으로 뺀 fold 모델, refit: 405행 전부 refit 모델. '
+                        help='oof: development 행마다 그 행을 검증으로 뺀 fold 모델, refit: 393행 전부 refit 모델. '
                              '기본값이 정본 출처라 읽는 쪽의 기본 경로와 여기 출력 자리가 같다')
     parser.add_argument('--reuse-radiomics', default=None,
                         help='이미 뽑아 둔 특징 CSV. radiomics 열을 그대로 쓰고 DL embedding 만 다시 붙인다')
