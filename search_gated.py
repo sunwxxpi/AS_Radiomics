@@ -1,9 +1,10 @@
-"""Gated fusion-MLP 의 stage 1 설정 7개를 development 5-fold 로 재고, 고른 설정과 그 gate-off 대조를 refit 한다.
+"""Gated fusion-MLP 의 stage 1 설정 7개를 development 5-fold 로 재고, 고른 설정과 그 gate-off 대조를 refit 하고 stage 2 를 고른다.
 
 설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, stage 1 헤드의 fold held-out macro-AUROC 평균으로 고른다. 동률이면 앞선 후보다.
 gate-off 는 같은 설정에서 gate 만 0.5 로 고정한 실행이고 `<설정>_gateoff` 자리에 놓인다. 고르는 대상이 아니다.
 `pilot` 단계는 기본값과 그 gate-off 만 돌려 G1 을 판정하고, 못 넘으면 뒤 단계로 가지 않는다.
 fold 하나가 job 하나이고 `--gpus` 의 GPU 마다 job 을 하나씩 꺼낸다. 기록과 가중치가 다 있는 fold 는 다시 부를 때 건너뛴다.
+stage 2 는 `evaluate_gated_stacking.py` 가 고른 설정과 그 gate-off 의 held-out 출력 위에서 고른다.
 test 는 열지 않는다. test 추론은 `train_gated_end_to_end.py --stage test` 가 따로 한다.
 """
 
@@ -21,6 +22,7 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
+from evaluate_gated_stacking import SELECTION_CSV_NAME as STAGE2_SELECTION_CSV_NAME
 from gated_models.end_to_end import (END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED, END_TO_END_TRAIN_CONFIG,
                                      FOLD_EPOCHS_CSV_NAME, REFIT_CHECKPOINT_NAME)
 from search_classifiers import selection_row
@@ -46,12 +48,13 @@ CLI_FLAGS = {'learning_rate': '--learning-rate', 'modality_dropout': '--modality
 PILOT_SETTING = SETTINGS[0][0]
 GATE_OFF_SUFFIX = '_gateoff'
 FOLDS = tuple(range(1, Config.DL_NUM_FOLDS + 1))
-STEPS = ('pilot', 'folds', 'select', 'gateoff', 'refit')
+STEPS = ('pilot', 'folds', 'select', 'gateoff', 'refit', 'stage2')
 
 PILOT_CSV_NAME = 'pilot.csv'
 STAGE1_SELECTION_CSV_NAME = 'stage1_selection.csv'
 GATE_ABLATION_CSV_NAME = 'gate_ablation.csv'
 SELECTION_CSV_NAME = 'selection.csv'
+STAGE2_DIR_NAME = 'stage2'
 
 
 def parse_args():
@@ -266,6 +269,19 @@ def refit(root, run, gpu, log_dir):
     return end_epoch
 
 
+def evaluate_stage2(root, chosen, log_dir):
+    """고른 설정과 그 gate-off 위에서 stage 2 후보를 재고 그 선택 표를 돌려준다."""
+    output_dir = os.path.join(root, STAGE2_DIR_NAME)
+    log("start stage 2 선택")
+    code = run_command([sys.executable, script('evaluate_gated_stacking.py'),
+                        '--stage1-dir', os.path.join(root, chosen), '--gate-off-dir', os.path.join(root, gate_off(chosen)),
+                        '--output-dir', output_dir], None, os.path.join(log_dir, 'stage2.log'))
+    log(f"end stage 2 선택 exit {code}")
+    if code != 0:
+        raise RuntimeError(f"stage 2 선택이 실패했다 — {log_dir}/stage2.log")
+    return pd.read_csv(os.path.join(output_dir, STAGE2_SELECTION_CSV_NAME))
+
+
 def print_table(title, table):
     print(f"\n--- {title} ---")
     print(table.to_string(index=False, float_format=lambda value: f'{value:.4f}'))
@@ -296,15 +312,13 @@ def run(args, root, log_dir):
         log(f"남은 fold job {len(jobs)}개")
         run_jobs(jobs, args.gpus, runner)
 
-    if not set(args.steps) & {'select', 'gateoff', 'refit'}:
+    if not set(args.steps) & {'select', 'gateoff', 'refit', 'stage2'}:
         return
     stage1, chosen = select_setting(root)
     stage1.to_csv(os.path.join(root, STAGE1_SELECTION_CSV_NAME), index=False)
     print_table("stage 1 설정 (fold held-out macro-AUROC)", stage1)
     log(f"고른 stage 1 설정: {chosen}")
-    selection = pd.DataFrame([selection_row('Gated fusion-MLP (stage 1)', stage1.rename(columns={'setting': 'model'}))])
-    selection.to_csv(os.path.join(root, SELECTION_CSV_NAME), index=False)
-    print_table("선택", selection)
+    selections = [selection_row('Gated fusion-MLP (stage 1)', stage1.rename(columns={'setting': 'model'}))]
 
     if 'gateoff' in args.steps:
         jobs = pending_jobs(root, [gate_off(chosen)])
@@ -317,6 +331,15 @@ def run(args, root, log_dir):
     if 'refit' in args.steps:
         for name in (chosen, gate_off(chosen)):
             log(f"{name} 의 refit 종료 epoch: {refit(root, name, args.gpus[0], log_dir)}")
+
+    if 'stage2' in args.steps:
+        stage2 = evaluate_stage2(root, chosen, log_dir)
+        print_table("stage 2 후보 (fold held-out macro-AUROC)", stage2)
+        selections.append(selection_row('Proposed (stage 2)', stage2))
+
+    selection = pd.DataFrame(selections)
+    selection.to_csv(os.path.join(root, SELECTION_CSV_NAME), index=False)
+    print_table("선택", selection)
 
 
 def main():
