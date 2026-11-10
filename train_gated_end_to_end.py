@@ -1,4 +1,4 @@
-"""Gated fusion 을 인코더까지 열어 학습한다 — 제안 모델이 DL 헤드의 천장 밖으로 나가는 유일한 길.
+"""모달별 gate 로 영상과 radiomics 를 섞는 gated fusion 을 인코더까지 열어 학습한다.
 
 fold 5개로 조기 종료 epoch 을 정하고 그 중앙값으로 development 전체를 다시 학습한다.
 test 는 `--stage test` 만 그 refit 한 벌로 연다. 학습 단계에 묶이면 설정을 고르기 전에 후보마다 test 가 열린다.
@@ -23,10 +23,12 @@ import torch
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
-from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
-                                     END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, MODEL_NAME,
-                                     PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, REFIT_CHECKPOINT_NAME,
-                                     EndToEndGatedTrainer, build_stub_encoder)
+from gated_models.end_to_end import (AUXILIARY_HEADS, AUXILIARY_VALUE_COLUMNS, DEVELOPMENT_GATE_OUTPUTS_CSV_NAME,
+                                     DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
+                                     END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, GATE_MEAN_COLUMN,
+                                     MODEL_NAME, PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, REFIT_CHECKPOINT_NAME,
+                                     TEST_GATE_OUTPUTS_CSV_NAME, EndToEndGatedTrainer, build_stub_encoder)
+from gated_models.modal_gate import GATES
 from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
@@ -34,7 +36,7 @@ from trainer.branches import (default_features_path, file_sha256, get_branch, lo
 from trainer.development_cv import check_split_agreement, fold_metric_rows, summarize
 from utils.logger import close_logging, setup_logging
 
-GATE_NORMS_CSV_NAME = 'gate_weight_norms.csv'
+GATE_DIAGNOSTICS_CSV_NAME = 'gate_diagnostics.csv'
 FOLD_METRICS_CSV_NAME = 'fold_metrics.csv'
 PREDICTIONS_CSV_NAME = 'test_cases_prediction_results.csv'
 SUMMARY_CSV_NAME = 'model_validation_summary.csv'
@@ -47,7 +49,7 @@ SMOKE_IMAGE_SHAPE = (8, 12, 12)
 SMOKE_HU_RANGE = (200.0, 1100.0)
 SMOKE_RADIOMICS = 6
 SMOKE_EMBEDDING_DIM = 8
-SMOKE_TRAIN_CONFIG = {**END_TO_END_TRAIN_CONFIG, 'batch_size': 2, 'epochs': 2, 'patience': 2,
+SMOKE_TRAIN_CONFIG = {**END_TO_END_TRAIN_CONFIG, 'batch_size': 2, 'epochs': 2, 'patience': 2, 'warmup_epochs': 0,
                       'num_workers': 0}
 
 
@@ -67,8 +69,8 @@ def parse_args():
                              '단계를 나눠 돌리려면 모든 실행에 같은 --output-dir 을 준다')
     parser.add_argument('--folds', default=None,
                         help='돌릴 fold 번호를 쉼표로. 기본은 전부')
-    parser.add_argument('--encoder-init', default='dl', choices=list(ENCODER_INITS),
-                        help='dl: DL 팔이 학습한 그 fold 의 인코더, coca: COCA 사전학습 그대로')
+    parser.add_argument('--encoder-init', default='coca', choices=list(ENCODER_INITS),
+                        help='coca: COCA 사전학습 그대로, dl: DL 팔이 학습한 그 fold 의 인코더')
     parser.add_argument('--smoke-test', action='store_true',
                         help='가짜 데이터와 작은 인코더로 배선만 확인한다. 성적에 뜻이 없다')
     sweep = parser.add_argument_group('stage 1 설정', 'development 5-fold 로만 견주는 축. 안 주면 기본값이다')
@@ -77,6 +79,11 @@ def parse_args():
     sweep.add_argument('--backbone-lr-ratio', type=float, default=None)
     sweep.add_argument('--weight-decay', type=float, default=None)
     sweep.add_argument('--dropout', type=float, default=None)
+    sweep.add_argument('--gate', default=None, choices=list(GATES),
+                       help='learned: 학습하는 gate, fixed: gate 를 0.5 로 고정한 대조')
+    sweep.add_argument('--modality-dropout', type=float, default=None,
+                       help='학습 샘플마다 한 모달의 입력을 지울 확률')
+    sweep.add_argument('--aux-weight', type=float, default=None, help='모달별 보조 헤드 손실의 가중 λ')
     sweep.add_argument('--epochs', type=int, default=None)
     sweep.add_argument('--patience', type=int, default=None)
     return parser.parse_args()
@@ -87,7 +94,8 @@ def config_overrides(args):
     train = {key: getattr(args, key) for key in ('learning_rate', 'backbone_lr_ratio', 'weight_decay',
                                                  'epochs', 'patience')
              if getattr(args, key) is not None}
-    model = {'dropout': args.dropout} if args.dropout is not None else {}
+    model = {key: getattr(args, key) for key in ('dropout', 'gate', 'modality_dropout', 'aux_weight')
+             if getattr(args, key) is not None}
     return train, model
 
 
@@ -169,7 +177,12 @@ def run_settings(args, trainer, encoder_init):
         'backbone_lr_ratio': trainer.train_config['backbone_lr_ratio'],
         'weight_decay': trainer.train_config['weight_decay'],
         'patience': trainer.train_config['patience'],
+        'warmup_epochs': trainer.train_config['warmup_epochs'],
         'dropout': trainer.model_config['dropout'],
+        'fusion_dim': trainer.model_config['fusion_dim'],
+        'gate': trainer.model_config['gate'],
+        'modality_dropout': trainer.model_config['modality_dropout'],
+        'aux_weight': trainer.model_config['aux_weight'],
         'random_seed': trainer.random_seed,
         'epoch_loss_aggregation': EPOCH_LOSS_AGGREGATION,
     }
@@ -307,6 +320,26 @@ def probability_rows(predictions):
     return rows
 
 
+def gate_output_columns(outputs):
+    """망이 케이스마다 낸 영상 몫과 보조 헤드 확률을 열 이름으로 묶는다."""
+    columns = {GATE_MEAN_COLUMN: outputs['gate_mean']}
+    for head in AUXILIARY_HEADS:
+        columns.update({column: outputs[head][:, index] for index, column in enumerate(AUXILIARY_VALUE_COLUMNS[head])})
+    return columns
+
+
+def gate_output_rows(fold_results):
+    """fold held-out 케이스의 gate 출력을 케이스 한 행으로. 행 순서는 `probability_rows` 와 같다."""
+    frames = []
+    for result in fold_results:
+        prediction = result['prediction']
+        frame = pd.DataFrame({'case_id': prediction.case_ids, 'fold': prediction.fold,
+                              'true_label': [CLASS_LABELS[index] for index in prediction.y_true],
+                              **gate_output_columns(result['outputs'])})
+        frames.append(frame.sort_values('case_id'))
+    return pd.concat(frames, ignore_index=True).to_dict('records')
+
+
 def save_test_predictions(output_dir, case_ids, y_true, y_proba, model_name=MODEL_NAME):
     frame = pd.DataFrame({
         'case_id': case_ids,
@@ -348,7 +381,7 @@ def run(args, output_dir):
 
     settings = run_settings(args, trainer, encoder_init)
     fold_epochs_path = os.path.join(output_dir, FOLD_EPOCHS_CSV_NAME)
-    gate_norms_path = os.path.join(output_dir, GATE_NORMS_CSV_NAME)
+    gate_path = os.path.join(output_dir, GATE_DIAGNOSTICS_CSV_NAME)
 
     if args.stage in ('folds', 'all'):
         with record_lock(output_dir):
@@ -356,7 +389,10 @@ def run(args, output_dir):
         print("\n--- stage 1: fold 학습 ---")
         fold_results = trainer.train_with_cv(development_df, fold_of_case, folds)
         gate_rows = [{'model': f"fold {result['fold']}", **result.pop('gate')} for result in fold_results]
+        gate_outputs = gate_output_rows(fold_results)
         predictions = [result.pop('prediction') for result in fold_results]
+        for result in fold_results:
+            del result['outputs']
 
         probabilities_path = os.path.join(output_dir, DEVELOPMENT_PROBS_CSV_NAME)
         with record_lock(output_dir):
@@ -364,7 +400,8 @@ def run(args, output_dir):
                             check=lambda frame: check_split_agreement(frame, fold_of_case, probabilities_path))
             metrics = merge_fold_rows(os.path.join(output_dir, FOLD_METRICS_CSV_NAME),
                                       fold_metric_rows(MODEL_NAME, predictions), 'fold')
-            merge_fold_rows(gate_norms_path, gate_rows, 'model')
+            merge_fold_rows(os.path.join(output_dir, DEVELOPMENT_GATE_OUTPUTS_CSV_NAME), gate_outputs, 'fold')
+            merge_fold_rows(gate_path, gate_rows, 'model')
             # refit 을 여는 파일이라 나머지가 다 선 뒤에 쓴다 — 앞에서 멈춘 실행의 기록으로 refit 이 돌면 안 된다.
             merge_fold_rows(fold_epochs_path, [{**result, **settings} for result in fold_results], 'fold')
         print(f"  fold 별 best epoch: {[result['best_epoch'] for result in fold_results]}")
@@ -384,7 +421,7 @@ def run(args, output_dir):
         print(f"\n--- stage 2: development {len(development_df)}행 refit (종료 epoch {end_epoch}) ---")
         model_path, gate = trainer.refit(development_df, end_epoch)
         with record_lock(output_dir):
-            merge_fold_rows(gate_norms_path, [{'model': 'refit', **gate}], 'model')
+            merge_fold_rows(gate_path, [{'model': 'refit', **gate}], 'model')
         print(f"  refit 완료: {model_path}")
 
     if args.stage == 'test':
@@ -392,18 +429,20 @@ def run(args, output_dir):
         check_refit_checkpoint(model_path, end_epoch)
         trainer.fit_refit_scaler(development_df)
         print(f"\n--- test {len(test_df)}행 추론 (refit 종료 epoch {end_epoch}) ---")
-        case_ids, y_true, y_proba = trainer.predict(test_df, model_path)
+        case_ids, y_true, outputs = trainer.predict(test_df, model_path)
+        y_proba = outputs['proba']
         save_test_predictions(output_dir, case_ids, y_true, y_proba)
+        pd.DataFrame({'case_id': case_ids, **gate_output_columns(outputs)}).sort_values('case_id').to_csv(
+            os.path.join(output_dir, TEST_GATE_OUTPUTS_CSV_NAME), index=False)
 
         summary = pd.DataFrame({MODEL_NAME: summarize_predictions(y_true, y_proba)}).T
         summary.index.name = 'Model'
         summary.to_csv(os.path.join(output_dir, SUMMARY_CSV_NAME))
         print(summary.to_string())
 
-    if os.path.exists(gate_norms_path):
-        print("\n--- gate 가 두 입력에 건 가중치 (입력 차원당 평균 |W|) ---")
-        print(pd.read_csv(gate_norms_path).to_string(index=False))
-        print("  두 입력이 다 정규화돼 들어오므로 두 열을 그대로 견준다. 한쪽이 훨씬 작으면 그 모달이 사실상 안 쓰인다.")
+    if os.path.exists(gate_path):
+        print("\n--- gate 진단 (층의 상대 변화 ‖W − W₀‖/‖W₀‖, held-out 영상 몫, 한 모달을 지운 macro-AUROC) ---")
+        print(pd.read_csv(gate_path).to_string(index=False, float_format=lambda value: f'{value:.4f}'))
 
 
 def main():

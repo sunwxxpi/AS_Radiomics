@@ -13,8 +13,10 @@ import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from train_gated_end_to_end import (PREDICTIONS_CSV_NAME, RECORDS_LOCK_NAME, SUMMARY_CSV_NAME, parse_folds,
-                                    record_lock)
+from gated_models.end_to_end import (DEVELOPMENT_GATE_OUTPUTS_CSV_NAME, DEVELOPMENT_PROBS_CSV_NAME,
+                                     FOLD_EPOCHS_CSV_NAME, GATE_OUTPUT_VALUE_COLUMNS, TEST_GATE_OUTPUTS_CSV_NAME)
+from train_gated_end_to_end import (GATE_DIAGNOSTICS_CSV_NAME, PREDICTIONS_CSV_NAME, RECORDS_LOCK_NAME,
+                                    SUMMARY_CSV_NAME, parse_folds, record_lock)
 
 REFIT_CHECKPOINT = 'refit_model.pth'
 SMOKE_TEST_ROWS = 6
@@ -49,6 +51,28 @@ class SplitStagesTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.path(PREDICTIONS_CSV_NAME)))
         self.assertFalse(os.path.exists(self.path(SUMMARY_CSV_NAME)))
 
+    def test_folds_record_the_gate_outputs_of_every_held_out_case(self):
+        probabilities = pd.read_csv(self.path(DEVELOPMENT_PROBS_CSV_NAME))
+        outputs = pd.read_csv(self.path(DEVELOPMENT_GATE_OUTPUTS_CSV_NAME))
+        self.assertEqual(list(outputs.columns), ['case_id', 'fold', 'true_label', *GATE_OUTPUT_VALUE_COLUMNS])
+        self.assertEqual(outputs[['case_id', 'fold']].values.tolist(), probabilities[['case_id', 'fold']].values.tolist())
+        self.assertTrue(outputs['gate_mean'].between(0, 1).all())
+        self.assertGreater(outputs['gate_mean'].nunique(), 1)
+
+    def test_gate_diagnostics_cover_every_fold_and_the_refit(self):
+        diagnostics = pd.read_csv(self.path(GATE_DIAGNOSTICS_CSV_NAME)).set_index('model')
+        self.assertEqual(sorted(diagnostics.index), ['fold 1', 'fold 2', 'refit'])
+        self.assertTrue((diagnostics[['gate_radiomics_change', 'gate_dl_change']] > 0).all().all())
+        folds = diagnostics.loc[['fold 1', 'fold 2']]
+        self.assertFalse(folds[['gate_mean', 'macro_auroc', 'macro_auroc_without_radiomics',
+                                'macro_auroc_without_dl']].isna().any().any())
+
+    def test_fold_records_carry_the_gate_settings(self):
+        recorded = pd.read_csv(self.path(FOLD_EPOCHS_CSV_NAME))
+        self.assertEqual(set(recorded['gate']), {'learned'})
+        self.assertEqual(set(recorded['encoder_init']), {'coca'})
+        self.assertEqual((recorded['modality_dropout'].iloc[0], recorded['aux_weight'].iloc[0]), (0.2, 0.5))
+
     def test_test_stage_infers_with_the_refit_weights(self):
         result = run_smoke(self.output_dir, '--stage', 'test')
         self.assertEqual(result.returncode, 0, result.stdout[-2000:])
@@ -56,6 +80,9 @@ class SplitStagesTests(unittest.TestCase):
         self.assertEqual(len(predictions), SMOKE_TEST_ROWS)
         self.assertTrue(predictions['case_id'].str.startswith('val_').all())
         self.assertTrue(os.path.exists(self.path(SUMMARY_CSV_NAME)))
+        outputs = pd.read_csv(self.path(TEST_GATE_OUTPUTS_CSV_NAME))
+        self.assertEqual(list(outputs.columns), ['case_id', *GATE_OUTPUT_VALUE_COLUMNS])
+        self.assertEqual(outputs['case_id'].tolist(), predictions['case_id'].tolist())
 
     def test_test_stage_rejects_refit_weights_from_another_end_epoch(self):
         with tempfile.TemporaryDirectory() as other:
@@ -77,6 +104,21 @@ class TestStageNeedsRefitTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('--stage refit', result.stdout)
             self.assertFalse(os.path.exists(os.path.join(output_dir, PREDICTIONS_CSV_NAME)))
+
+
+class GateOffTests(unittest.TestCase):
+    def test_fixed_gate_runs_with_a_constant_image_share_and_refuses_to_mix_with_a_learned_gate(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            result = run_smoke(output_dir, '--stage', 'folds', '--folds', '1', '--gate', 'fixed')
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+            outputs = pd.read_csv(os.path.join(output_dir, DEVELOPMENT_GATE_OUTPUTS_CSV_NAME))
+            self.assertEqual(set(outputs['gate_mean']), {0.5})
+            diagnostics = pd.read_csv(os.path.join(output_dir, GATE_DIAGNOSTICS_CSV_NAME))
+            self.assertEqual(diagnostics['gate_radiomics_change'].tolist(), [0.0])
+
+            mixed = run_smoke(output_dir, '--stage', 'folds', '--folds', '2')
+            self.assertNotEqual(mixed.returncode, 0)
+            self.assertIn('다른 설정', mixed.stdout)
 
 
 class ParseFoldsTests(unittest.TestCase):

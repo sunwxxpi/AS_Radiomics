@@ -1,4 +1,4 @@
-"""영상 인코더 · gate · 분류 헤드를 한 그래프에 놓고 같이 학습하는 gated fusion.
+"""영상 인코더 · 모달별 gate · 분류 헤드를 한 그래프에 놓고 같이 학습하는 gated fusion.
 
 embedding 을 얼린 채 뒤에 분류기를 얹으면 제안 모델의 천장이 DL 팔의 헤드 자신이다 — 같은 320차원을 받아 선형층을 새로 맞추는 꼴이라
 잘해야 그 헤드를 재현한다. 인코더까지 같이 학습해야 그 밖으로 나간다.
@@ -14,21 +14,22 @@ import torch.nn as nn
 from monai.data import worker_init_fn
 from monai.utils import set_determinism
 from sklearn.preprocessing import LabelEncoder, StandardScaler
+from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from config import Config
 from DL_Classification.dl_cls_dataset import build_transforms, load_nifti_image
 from DL_Classification.dl_cls_model import nnUNetClassificationModel
-from gated_models.gated_model import GatedFusionClassifier
 from gated_models.gated_trainer import set_seed as set_torch_seed
-from stats.metrics import CLASS_LABELS
+from gated_models.modal_gate import ModalGateFusion
+from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import build_fold_splits, radiomics_columns, select_folds
 from trainer.development_cv import FoldPrediction
 
 REFIT_TAG = 'refit'
 REFIT_CHECKPOINT_NAME = 'refit_model.pth'
-ENCODER_INITS = ('dl', 'coca')
+ENCODER_INITS = ('coca', 'dl')
 
 # 체크포인트 옆에 놓이는 이 둘이 체크포인트의 내력이다 — 어느 특징 CSV 로 학습했고 어느 fold 를 held-out 으로 뒀는지.
 # 그 체크포인트를 다시 읽는 쪽이 자기 입력을 여기에 견줘야 하므로 파일 이름과 컬럼 규약을 쓰는 쪽과 읽는 쪽이 같이 본다.
@@ -39,24 +40,38 @@ MODEL_NAME = 'GatedEndToEnd'
 PROBABILITY_VALUE_COLUMNS = tuple(f'{MODEL_NAME}_proba_{label}' for label in CLASS_LABELS)
 PROBABILITY_COLUMNS = ('case_id', 'fold', 'true_label', *PROBABILITY_VALUE_COLUMNS)
 
-# 인코더가 같이 도는 것 말고는 얼린 stage 1 과 같은 구조·같은 조기 종료 규약이다.
-# backbone_lr_ratio 는 DL 팔이 쓰는 이름 그대로다 — 322건에 인코더를 통째로 여는 것이라 헤드보다 느리게 움직여야 한다.
+# 융합 헤드 말고 망이 케이스마다 내는 것 — 환자별 영상 몫과 모달별 보조 헤드의 확률. stage 2 와 gate 분석이 읽는다.
+GATE_MEAN_COLUMN = 'gate_mean'
+AUXILIARY_HEADS = ('radiomics', 'dl')
+AUXILIARY_VALUE_COLUMNS = {head: tuple(f'{head}_head_proba_{label}' for label in CLASS_LABELS)
+                           for head in AUXILIARY_HEADS}
+GATE_OUTPUT_VALUE_COLUMNS = (GATE_MEAN_COLUMN, *AUXILIARY_VALUE_COLUMNS['radiomics'], *AUXILIARY_VALUE_COLUMNS['dl'])
+DEVELOPMENT_GATE_OUTPUTS_CSV_NAME = 'development_gate_outputs.csv'
+TEST_GATE_OUTPUTS_CSV_NAME = 'test_gate_outputs.csv'
+
+# 학습률 곡선은 DL 팔과 같다 — warmup 동안 `warmup_start` 배에서 1배로 오르고 그 뒤 cosine 으로 `min_lr` 까지 내린다.
+# backbone_lr_ratio 는 DL 팔이 쓰는 이름 그대로다.
 END_TO_END_TRAIN_CONFIG = {
     'learning_rate': 1e-4,
-    'backbone_lr_ratio': 0.1,
+    'backbone_lr_ratio': 1.0,
     'weight_decay': 1e-2,
     'min_lr': 1e-6,
+    'warmup_epochs': 10,
+    'warmup_start': 0.01,
     'batch_size': 4,
-    'epochs': 60,
+    'epochs': 150,
     'patience': 20,
     'label_smoothing': 0.1,
     'num_workers': 4,
 }
 
 END_TO_END_MODEL_CONFIG = {
-    'fusion_dim': None,
+    'fusion_dim': 128,
     'hidden_dims': [256, 128],
     'dropout': 0.3,
+    'gate': 'learned',
+    'modality_dropout': 0.2,
+    'aux_weight': 0.5,
 }
 
 END_TO_END_RANDOM_SEED = 50
@@ -110,47 +125,110 @@ def load_encoder_weights(encoder, checkpoint_path):
 
 
 class EndToEndGatedClassifier(nn.Module):
-    """영상 → 인코더 → embedding 정규화 → gate(radiomics 와 함께) → 분류 헤드.
+    """영상 → 인코더 → embedding 정규화 → 모달별 gate(radiomics 와 함께) → 분류 헤드.
 
-    얼린 갈래는 두 입력을 다 `StandardScaler` 로 맞춰 gate 에 넣는다. 여기서는 인코더가 같이 학습돼 고정 스케일러를 못 쓰므로
-    `BatchNorm1d` 가 그 자리를 대신한다 — 없으면 인코더 출력이 차원당 분산 0.05 로 들어가 정규화된 radiomics 에 20배 눌린다.
+    인코더가 같이 학습돼 embedding 에 고정 스케일러를 못 쓰므로 `BatchNorm1d` 가 그 자리를 대신한다.
+    없으면 인코더 출력이 차원당 분산 0.05 로 들어가 정규화된 radiomics 에 20배 눌린다.
     """
 
-    def __init__(self, backbone, radiomics_dim, dl_dim, num_classes, fusion_dim=None,
-                 hidden_dims=(256, 128), dropout=0.3):
+    def __init__(self, backbone, radiomics_dim, dl_dim, num_classes, fusion_dim=128, hidden_dims=(256, 128),
+                 dropout=0.3, gate='learned', modality_dropout=0.0, aux_weight=0.0):
         super().__init__()
+        if not 0.0 <= modality_dropout <= 1.0:
+            raise ValueError(f"modality dropout 이 {modality_dropout} 이다")
         self.backbone = backbone
         self.embedding_norm = nn.BatchNorm1d(dl_dim)
-        self.fusion = GatedFusionClassifier(
-            radiomics_dim=radiomics_dim,
-            dl_dim=dl_dim,
-            num_classes=num_classes,
-            fusion_dim=fusion_dim,
-            hidden_dims=list(hidden_dims),
-            dropout=dropout
-        )
+        self.fusion = ModalGateFusion(radiomics_dim=radiomics_dim, dl_dim=dl_dim, num_classes=num_classes,
+                                      fusion_dim=fusion_dim, hidden_dims=tuple(hidden_dims), dropout=dropout, gate=gate)
+        self.modality_dropout = modality_dropout
+        self.aux_weight = aux_weight
 
     def head_parameters(self):
         """backbone 과 학습률을 다르게 주는 쪽. 정규화 층도 여기 속한다."""
-        return list(self.embedding_norm.parameters()) + list(self.fusion.parameters())
+        return [parameter for module in (self.embedding_norm, self.fusion) for parameter in module.parameters()
+                if parameter.requires_grad]
+
+    def encode(self, images):
+        """영상의 embedding. 학습 중에는 인코더를 stage 단위로 gradient checkpointing 한다.
+
+        batch 4 의 activation 을 다 들고 있으면 58 GB 라 40GB 카드에 안 올라간다. 값과 기울기는 그대로이고 역전파 때 stage 를 한 번 더 계산한다.
+        인코더에 running stat 을 쌓는 층이나 dropout 이 없어야 두 번째 계산이 같은 값을 낸다 — nnU-Net 인코더는 InstanceNorm 뿐이다.
+        """
+        encoder = getattr(self.backbone, 'encoder_module', None)
+        if not self.training or encoder is None:
+            return self.backbone(images)
+
+        hidden = images
+        for stage in (encoder.stem, *encoder.stages):
+            hidden = checkpoint(stage, hidden, use_reentrant=False)
+        return hidden.mean(dim=tuple(range(2, hidden.ndim)))
+
+    def sample_modality_keep(self, batch_size):
+        """샘플마다 확률 `modality_dropout` 으로 두 모달 중 하나를 지운다. `(radiomics 를 쓰는지, 영상을 쓰는지)` 를 돌려준다."""
+        dropped = torch.rand(batch_size) < self.modality_dropout
+        radiomics_side = torch.rand(batch_size) < 0.5
+        return ~(dropped & radiomics_side), ~(dropped & ~radiomics_side)
+
+    def parts(self, images, radiomics, keep_radiomics=None, keep_dl=None, blank=None):
+        """융합 헤드와 보조 헤드의 로짓, gate 값. `blank` 에 `'radiomics'` 나 `'dl'` 을 주면 그 모달을 전 샘플에서 지운다."""
+        if blank is not None:
+            keep = torch.zeros(len(radiomics), dtype=torch.bool, device=radiomics.device)
+            keep_radiomics, keep_dl = (keep, None) if blank == 'radiomics' else (None, keep)
+        return self.fusion(radiomics, self.embedding_norm(self.encode(images)), keep_radiomics, keep_dl)
 
     def forward(self, images, radiomics):
-        return self.fusion(radiomics, self.embedding_norm(self.backbone(images)))
+        return self.parts(images, radiomics)['logits']
+
+    def training_loss(self, images, radiomics, labels, criterion):
+        """`(융합 헤드 로짓, 융합 헤드 손실, 역전파할 손실)`.
+
+        보조 손실은 그 모달이 지워진 샘플을 빼고 건다 — 0 입력에는 라벨을 가릴 근거가 없어 보조 헤드가 클래스 비율만 배운다.
+        """
+        keep_radiomics = keep_dl = None
+        if self.training and self.modality_dropout > 0:
+            keep_radiomics, keep_dl = (keep.to(labels.device) for keep in self.sample_modality_keep(len(labels)))
+
+        parts = self.parts(images, radiomics, keep_radiomics, keep_dl)
+        loss = criterion(parts['logits'], labels)
+        objective = loss
+        if self.aux_weight > 0:
+            for head, keep in (('radiomics', keep_radiomics), ('dl', keep_dl)):
+                logits, targets = parts[f'{head}_logits'], labels
+                if keep is not None:
+                    logits, targets = logits[keep], labels[keep]
+                if len(targets):
+                    objective = objective + self.aux_weight * criterion(logits, targets)
+        return parts['logits'], loss, objective
 
 
-def modality_weight_norms(model):
-    """gate 와 변환층이 두 입력에 걸어 둔 가중치 크기 — 입력 차원당 평균 |W| 다.
+def fusion_weights(model):
+    """gate 와 두 투영 층의 가중치 사본. 학습 전에 떠 두면 `fusion_weight_changes` 가 그 뒤의 움직임을 잰다."""
+    fusion = model.fusion
+    return {name: layer.weight.detach().cpu().clone()
+            for name, layer in (('gate', fusion.gate_layer), ('radiomics_projection', fusion.radiomics_projection),
+                                ('dl_projection', fusion.dl_projection))}
 
-    두 입력이 다 정규화돼 들어오므로 두 열을 그대로 견줄 수 있다. 한쪽이 다른 쪽보다 훨씬 작으면 그 모달이 사실상 안 쓰이는 것이다.
+
+def fusion_weight_changes(model, initial):
+    """gate 와 투영 층이 초기값에서 움직인 상대 크기 `‖W − W₀‖ / ‖W₀‖`. gate 층은 radiomics 열과 영상 열을 따로 잰다.
+
+    두 입력이 다 정규화돼 들어오므로 두 열을 그대로 견줄 수 있다. gate 가 한 모달의 열만 움직였다면 그 모달을 보고 몫을 정하는 것이다.
     """
-    fusion = model.fusion.gated_fusion
-    radiomics_dim = fusion.radiomics_dim
-    norms = {}
-    for name, layer in (('transform', fusion.transform_layer), ('gate', fusion.gate_layer)):
-        weight = layer.weight.detach().abs()
-        norms[f'{name}_radiomics'] = float(weight[:, :radiomics_dim].mean())
-        norms[f'{name}_dl'] = float(weight[:, radiomics_dim:].mean())
-    return norms
+    def relative(now, before):
+        return float(torch.linalg.norm(now - before) / torch.linalg.norm(before))
+
+    current = fusion_weights(model)
+    radiomics_dim = model.fusion.radiomics_dim
+    return {
+        'gate_radiomics_change': relative(current['gate'][:, :radiomics_dim], initial['gate'][:, :radiomics_dim]),
+        'gate_dl_change': relative(current['gate'][:, radiomics_dim:], initial['gate'][:, radiomics_dim:]),
+        'radiomics_projection_change': relative(current['radiomics_projection'], initial['radiomics_projection']),
+        'dl_projection_change': relative(current['dl_projection'], initial['dl_projection']),
+    }
+
+
+def macro_auroc(y_true, y_proba):
+    return metrics_from_predictions(y_true, y_proba)['overall']['macro_auroc']
 
 
 class GatedImageDataset(Dataset):
@@ -194,7 +272,7 @@ class EndToEndGatedTrainer:
     """
 
     def __init__(self, output_dir, train_config=None, model_config=None, encoder_factory=None,
-                 encoder_init='dl', random_seed=END_TO_END_RANDOM_SEED, device=None):
+                 encoder_init='coca', random_seed=END_TO_END_RANDOM_SEED, device=None):
         if encoder_init not in ENCODER_INITS:
             raise ValueError(f"모르는 인코더 초기화 {encoder_init} (가능: {', '.join(ENCODER_INITS)})")
 
@@ -204,6 +282,8 @@ class EndToEndGatedTrainer:
         self.encoder_factory = encoder_factory or build_nnunet_encoder
         self.encoder_init = encoder_init
         self.random_seed = random_seed
+        if not 0 <= self.train_config['warmup_epochs'] < self.train_config['epochs']:
+            raise ValueError(f"warmup {self.train_config['warmup_epochs']} epoch 이 전체 {self.train_config['epochs']} epoch 안에 안 들어간다")
         self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
         self.label_encoder = LabelEncoder()
@@ -300,9 +380,12 @@ class EndToEndGatedTrainer:
             radiomics_dim=data['radiomics_dim'],
             dl_dim=dl_dim,
             num_classes=len(CLASS_LABELS),
-            fusion_dim=self.model_config.get('fusion_dim'),
-            hidden_dims=self.model_config.get('hidden_dims', [256, 128]),
-            dropout=self.model_config.get('dropout', 0.3)
+            fusion_dim=self.model_config['fusion_dim'],
+            hidden_dims=self.model_config['hidden_dims'],
+            dropout=self.model_config['dropout'],
+            gate=self.model_config['gate'],
+            modality_dropout=self.model_config['modality_dropout'],
+            aux_weight=self.model_config['aux_weight']
         )
         return model.to(self.device)
 
@@ -315,7 +398,7 @@ class EndToEndGatedTrainer:
                                    weight=torch.tensor(weights, dtype=torch.float32).to(self.device))
 
     def _build_optimizer(self, model):
-        """backbone 을 헤드보다 느리게 움직인다. 두 무리를 같은 학습률로 열면 322건에 인코더가 먼저 무너진다.
+        """backbone 과 헤드를 `backbone_lr_ratio` 만큼 다른 학습률로 움직인다.
 
         스케줄러는 곱셈형이라 두 무리의 비가 마지막 epoch 까지 그대로다.
         `CosineAnnealingLR` 은 `eta_min` 을 절대값으로 걸어 두 무리를 같은 바닥으로 모으므로 비가 1 로 무너진다.
@@ -326,11 +409,16 @@ class EndToEndGatedTrainer:
             {'params': model.head_parameters(), 'lr': learning_rate},
         ], lr=learning_rate, weight_decay=self.train_config['weight_decay'])
 
-        epochs = self.train_config['epochs']
-        floor = self.train_config['min_lr'] / learning_rate
-        scheduler = torch.optim.lr_scheduler.LambdaLR(
-            optimizer, lambda epoch: floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(epoch, epochs) / epochs)))
-        return optimizer, scheduler
+        epochs, warmup = self.train_config['epochs'], self.train_config['warmup_epochs']
+        start, floor = self.train_config['warmup_start'], self.train_config['min_lr'] / learning_rate
+
+        def factor(epoch):
+            if epoch < warmup:
+                return start + (1.0 - start) * epoch / warmup
+            progress = (min(epoch, epochs) - warmup) / (epochs - warmup)
+            return floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+        return optimizer, torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
 
     def _run_epoch(self, model, loader, criterion, optimizer, description):
         training = optimizer is not None
@@ -343,12 +431,14 @@ class EndToEndGatedTrainer:
                 radiomics = batch['radiomics'].to(self.device)
                 labels = batch['label'].to(self.device)
 
-                logits = model(images, radiomics)
-                loss = criterion(logits, labels)
                 if training:
+                    logits, loss, objective = model.training_loss(images, radiomics, labels, criterion)
                     optimizer.zero_grad()
-                    loss.backward()
+                    objective.backward()
                     optimizer.step()
+                else:
+                    logits = model(images, radiomics)
+                    loss = criterion(logits, labels)
 
                 # CE의 분모로 합산해야 작은 마지막 batch와 클래스 구성이 종료 loss를 왜곡하지 않는다.
                 batch_weight = (labels.numel() if criterion.weight is None
@@ -364,15 +454,21 @@ class EndToEndGatedTrainer:
         name = REFIT_CHECKPOINT_NAME if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'
         return os.path.join(self.output_dir, name)
 
-    def _predict_loader(self, model, loader, description):
-        """로더가 낸 순서 그대로의 확률. 부르는 쪽이 `shuffle=False` 로 만든 로더를 넘겨야 행이 맞는다."""
+    def _predict_loader(self, model, loader, description, blank=None):
+        """로더가 낸 순서 그대로의 출력 — 융합 헤드 확률 `proba`, 보조 헤드 확률 `radiomics` · `dl`, 환자별 영상 몫 `gate_mean`.
+
+        부르는 쪽이 `shuffle=False` 로 만든 로더를 넘겨야 행이 맞는다. `blank` 는 그 모달을 지운 채 추론한다.
+        """
         model.eval()
-        probabilities = []
+        outputs = {'proba': [], 'radiomics': [], 'dl': [], 'gate_mean': []}
         with torch.no_grad():
             for batch in tqdm(loader, desc=description, leave=False):
-                logits = model(batch['image'].to(self.device), batch['radiomics'].to(self.device))
-                probabilities.append(torch.softmax(logits, dim=1).cpu().numpy())
-        return np.concatenate(probabilities, axis=0)
+                parts = model.parts(batch['image'].to(self.device), batch['radiomics'].to(self.device), blank=blank)
+                outputs['proba'].append(torch.softmax(parts['logits'], dim=1).cpu().numpy())
+                for head in AUXILIARY_HEADS:
+                    outputs[head].append(torch.softmax(parts[f'{head}_logits'], dim=1).cpu().numpy())
+                outputs['gate_mean'].append(parts['gate'].mean(dim=1).cpu().numpy())
+        return {name: np.concatenate(values, axis=0) for name, values in outputs.items()}
 
     def check_wiring(self, data):
         """두 입력이 정말 분류 헤드까지 닿는지 한 배치로 본다.
@@ -396,7 +492,7 @@ class EndToEndGatedTrainer:
         return {name: float((logits - base).abs().max()) for name, logits in moved.items()}
 
     def train_fold(self, data, train_idx, val_idx, fold):
-        """fold 하나를 학습해 best epoch 과 그 체크포인트의 held-out 예측을 낸다. `best_epoch` 은 1부터 센다.
+        """fold 하나를 학습해 best epoch 과 그 체크포인트의 held-out 예측 · gate 진단을 낸다. `best_epoch` 은 1부터 센다.
 
         예측을 여기서 같이 내는 것은 조기 종료가 val loss 로만 고르기 때문이다 — 손실만으로는 이 학습이 DL 팔의 macro-AUROC 를 넘었는지 알 수 없다.
         """
@@ -406,6 +502,7 @@ class EndToEndGatedTrainer:
         val_loader = self._loader(data, val_idx, self.test_transform, shuffle=False)
 
         model = self._build_model(data, fold)
+        initial = fusion_weights(model)
         criterion = self._build_criterion(data['y'][train_idx])
         optimizer, scheduler = self._build_optimizer(model)
 
@@ -422,7 +519,7 @@ class EndToEndGatedTrainer:
             if val_loss < best['best_val_loss']:
                 # 마지막 epoch 에서 읽으면 표에 오르는 체크포인트를 설명하지 않는다.
                 best.update(best_epoch=epoch, best_val_loss=val_loss, best_val_acc=val_acc,
-                            gate=modality_weight_norms(model))
+                            gate=fusion_weight_changes(model, initial))
                 torch.save({'model_state_dict': model.state_dict(), 'epoch': epoch,
                             'val_loss': val_loss, 'val_acc': val_acc}, self._checkpoint_path(fold))
                 since_best = 0
@@ -438,12 +535,18 @@ class EndToEndGatedTrainer:
         # 마지막 epoch 의 가중치가 아니라 표에 오르는 그 체크포인트가 낸 확률이어야 한다.
         model.load_state_dict(torch.load(self._checkpoint_path(fold),
                                          map_location=self.device)['model_state_dict'])
-        best['prediction'] = FoldPrediction(
-            fold=fold,
-            case_ids=data['case_ids'][val_idx],
-            y_true=data['y'][val_idx],
-            y_proba=self._predict_loader(model, val_loader, f'fold {fold} held-out 추론')
-        )
+        y_true = data['y'][val_idx]
+        outputs = self._predict_loader(model, val_loader, f'fold {fold} held-out 추론')
+        best['prediction'] = FoldPrediction(fold=fold, case_ids=data['case_ids'][val_idx], y_true=y_true,
+                                            y_proba=outputs['proba'])
+        best['outputs'] = outputs
+        best['gate'].update(
+            gate_mean=float(outputs['gate_mean'].mean()), gate_sd=float(outputs['gate_mean'].std()),
+            macro_auroc=macro_auroc(y_true, outputs['proba']),
+            # 한 모달을 지웠을 때 떨어지는 폭이 융합 헤드가 그 모달에 기대는 정도다.
+            **{f'macro_auroc_without_{name}': macro_auroc(
+                y_true, self._predict_loader(model, val_loader, f'fold {fold} {name} 없이', blank=name)['proba'])
+               for name in AUXILIARY_HEADS})
         return best
 
     def train_with_cv(self, development_df, fold_of_case, folds=None):
@@ -463,6 +566,7 @@ class EndToEndGatedTrainer:
         train_loader = self._loader(data, indices, self.train_transform, shuffle=True)
 
         model = self._build_model(data, REFIT_TAG)
+        initial = fusion_weights(model)
         criterion = self._build_criterion(data['y'])
         optimizer, scheduler = self._build_optimizer(model)
 
@@ -474,7 +578,7 @@ class EndToEndGatedTrainer:
 
         path = self._checkpoint_path(REFIT_TAG)
         torch.save({'model_state_dict': model.state_dict(), 'epoch': end_epoch}, path)
-        return path, modality_weight_norms(model)
+        return path, fusion_weight_changes(model, initial)
 
     def fit_refit_scaler(self, development_df):
         """refit 이 맞추는 그 행으로 radiomics 스케일러를 맞춘다. refit 과 다른 프로세스에서 test 를 추론할 때도 이것을 부른다."""
@@ -483,7 +587,7 @@ class EndToEndGatedTrainer:
         return data
 
     def predict(self, features_df, checkpoint_path):
-        """맞춰 둔 스케일러와 체크포인트로 확률을 낸다. 행 순서는 넘긴 프레임 그대로다."""
+        """맞춰 둔 스케일러와 체크포인트로 `(case_ids, y_true, 출력)` 을 낸다. 행 순서는 넘긴 프레임 그대로다."""
         if self.fitted_on != REFIT_TAG:
             raise ValueError(f"스케일러가 {self.fitted_on} 것인데 refit 모델로 추론한다")
 

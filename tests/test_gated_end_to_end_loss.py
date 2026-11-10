@@ -7,7 +7,7 @@ import unittest
 import pandas as pd
 import torch
 
-from gated_models.end_to_end import EndToEndGatedTrainer
+from gated_models.end_to_end import EndToEndGatedClassifier, EndToEndGatedTrainer, build_stub_encoder
 from train_gated_end_to_end import check_recorded_settings
 
 
@@ -18,19 +18,12 @@ class LogitModel(torch.nn.Module):
 
 class EpochLossTests(unittest.TestCase):
     def test_reporting_fix_preserves_optimizer_updates(self):
-        class LinearModel(torch.nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.linear = torch.nn.Linear(3, 3)
-
-            def forward(self, images, radiomics):
-                return self.linear(images)
-
         torch.manual_seed(50)
-        actual = LinearModel()
+        backbone, dl_dim = build_stub_encoder(4)
+        actual = EndToEndGatedClassifier(backbone, 2, dl_dim, 3, fusion_dim=5, hidden_dims=(6,), dropout=0.0)
         expected = copy.deepcopy(actual)
         criterion = torch.nn.CrossEntropyLoss(weight=torch.tensor([1., 2., 3.]), label_smoothing=0.1)
-        loader = [{'image': torch.randn(4, 3), 'radiomics': torch.zeros(4, 1),
+        loader = [{'image': torch.randn(4, 1, 4, 6, 6), 'radiomics': torch.randn(4, 2),
                    'label': torch.tensor([0, 1, 2, 2])} for _ in range(2)]
         optimizer = torch.optim.AdamW(expected.parameters(), lr=1e-4)
         for batch in loader:
