@@ -83,7 +83,7 @@ class BranchSpec:
     `classifiers` 는 후보군이고 `select_classifier` 가 켜진 갈래만 development CV 로 그중 하나를 고른다.
     꺼진 갈래는 분류기가 구조로 정해져 있어 고를 것이 없다.
     `input_feature_count` 는 특징 선택을 걸지 않는 갈래에서 분류기가 실제로 받아야 하는 차원이다.
-    `stage2_input` 은 gated 갈래에서만 뜻이 있고, `lr_c` · `lr_class_weight` 는 갈래마다 다른 LR 정칙화를 정한다.
+    `stage2_input` 은 gated 갈래에서만 뜻이 있고, `lr_c` · `lr_class_weight` · `mlp_alpha` 는 갈래마다 다른 정칙화를 정한다.
     """
 
     name: str
@@ -98,6 +98,7 @@ class BranchSpec:
     stage2_input: str = 'fused'
     lr_c: float = 1.0
     lr_class_weight: str = None
+    mlp_alpha: float = 1.0
 
 
 def _radiomics_count():
@@ -194,6 +195,19 @@ def apply_branch_settings(spec, mode):
     Config.CLASSIFICATION_MODELS = list(spec.classifiers)
     Config.LR_C = spec.lr_c
     Config.LR_CLASS_WEIGHT = spec.lr_class_weight
+    Config.MLP_ALPHA = spec.mlp_alpha
+
+
+def classifier_label(spec):
+    """분류기 하나와 그것이 받는 정칙화만 적은 이름. 탐색 표의 후보 이름이자 실행 기록의 분류기 칸이다."""
+    if len(spec.classifiers) != 1:
+        raise ValueError(f"{spec.label}: 분류기가 하나가 아니다 {list(spec.classifiers)}")
+    name = spec.classifiers[0]
+    if name == 'LR':
+        return f"LR (C={spec.lr_c:g}, class_weight={spec.lr_class_weight or 'none'})"
+    if name in ('MLP1', 'MLP2'):
+        return f"{name} (alpha={spec.mlp_alpha:g})"
+    return name
 
 
 def dl_columns(features_df):

@@ -197,7 +197,7 @@ class Config:
     MLP2_HIDDEN_LAYER_SIZES = (128, 128)   # 은닉층 2개. 폭을 MLP1 과 맞춰 두 후보의 구조 차이를 은닉층 수 하나로 줄인다
     MLP_ACTIVATION = 'relu'       # 은닉층 활성화 함수
     MLP_SOLVER = 'adam'           # 최적화 알고리즘
-    MLP_ALPHA = 1.0               # L2 정규화 강도. 튜닝한 값이 아니라 두 후보에 같이 거는 고정값이다
+    MLP_ALPHA = 1.0               # L2 정규화 강도. 갈래 실행에서는 갈래 정의의 값이 덮어쓴다
     MLP_LEARNING_RATE_INIT = 1e-3 # 초기 학습률
     MLP_MAX_ITER = 2000           # 최대 epoch 수
     MLP_EARLY_STOPPING = False    # 켜면 학습 데이터에서 검증분을 떼어 조기 종료
