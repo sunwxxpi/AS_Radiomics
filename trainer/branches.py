@@ -22,6 +22,7 @@ DATA_SOURCES = ('train', 'val')
 PROVENANCE_JSON_NAME = 'provenance.json'
 FEATURES_CSV_NAME = 'features.csv'
 GATED_STAGE2_INPUTS = ('fused', 'penultimate', 'hidden1', 'penultimate_radiomics')
+RADIOMICS_CLASSIFIER_FIELDS = ('classifiers', 'lr_c', 'lr_class_weight', 'mlp_alpha')
 
 
 def features_dataset_name(base_dir=None, embedding_source=None):
@@ -80,8 +81,8 @@ def read_provenance(features_path):
 class BranchSpec:
     """갈래 하나의 설정.
 
-    `classifiers` 는 후보군이고 `select_classifier` 가 켜진 갈래만 development CV 로 그중 하나를 고른다.
-    꺼진 갈래는 분류기가 구조로 정해져 있어 고를 것이 없다.
+    `classifiers` 는 분류기 하나다. Radiomics-only 와 Concatenation fusion 의 분류기와 정칙화는 `search_classifiers.py` 가
+    development 5-fold 로 고른 값이고, Ensemble 은 Radiomics-only 의 것을 그대로 받는다.
     `input_feature_count` 는 특징 선택을 걸지 않는 갈래에서 분류기가 실제로 받아야 하는 차원이다.
     `stage2_input` 은 gated 갈래에서만 뜻이 있고, `lr_c` · `lr_class_weight` · `mlp_alpha` 는 갈래마다 다른 정칙화를 정한다.
     """
@@ -92,8 +93,7 @@ class BranchSpec:
     feature_selection: str
     use_gated_fusion: bool = False
     use_ensemble: bool = False
-    select_classifier: bool = True
-    classifiers: tuple = ('LR', 'MLP1', 'MLP2')
+    classifiers: tuple = ('LR',)
     input_feature_count: int = field(default=None)
     stage2_input: str = 'fused'
     lr_c: float = 1.0
@@ -116,6 +116,9 @@ BRANCHES = {
         use_dl_embedding=False,
         feature_selection='none',
         input_feature_count=None,
+        # search_classifiers.py 가 18개 후보에서 고른 값이다. development 5-fold macro-AUROC 0.860 이고 후보 평균은 0.818 이다.
+        classifiers=('MLP1',),
+        mlp_alpha=10.0,
     ),
     'concat': BranchSpec(
         name='concat',
@@ -123,9 +126,9 @@ BRANCHES = {
         use_dl_embedding=True,
         feature_selection='none',
         input_feature_count=None,
-        # 427차원에 학습 258행이라 기본 정칙화가 너무 약하다. 두 값은 test 조건을 흉내 낸 development 5-fold 로 고른 것이다.
-        # 1e-5~3e-4 구간이 0.871~0.872 로 평평해 fold 간 sd 0.023 안이다 — 구간 안의 어느 값인지는 이 계측으로 안 갈린다.
-        # `class_weight` 는 LR 만 받으므로 같은 갈래의 MLP 두 후보는 가중 없이 견준다.
+        # search_classifiers.py 가 fold embedding bank 위의 development 5-fold 로 18개 후보에서 고른 값이다.
+        # `C` 1e-4~1e-3 의 LR 네 후보가 0.8500~0.8502 로 평평해, 이 구간 안의 어느 값인지는 이 계측으로 안 갈린다.
+        classifiers=('LR',),
         lr_c=1e-4,
         lr_class_weight='balanced',
     ),
@@ -135,7 +138,6 @@ BRANCHES = {
         use_dl_embedding=True,
         feature_selection='lasso',
         use_gated_fusion=True,
-        select_classifier=False,
         classifiers=('LR',),
         # stage 2 도 427차원에 학습 258행이라 Concatenation fusion 과 같은 자리에서 같은 병이 걸렸다 — 기본 `C`=1.0 에서
         # end-to-end 표현 위의 macro-AUROC 이 0.8393 이고 1e-4 에서 0.8623 이다. 1e-4~1e-3 이 0.8605~0.8623 으로 평평해
@@ -163,6 +165,12 @@ def get_branch(name):
         raise ValueError(f"모르는 갈래 {name} (가능: {', '.join(BRANCHES)})")
 
     spec = BRANCHES[name]
+    if spec.use_ensemble:
+        # 두 정의를 따로 적으면 Radiomics-only 만 고쳐도 Ensemble 이 옛 분류기로 test 를 연다.
+        radiomics = BRANCHES['radiomics']
+        spec = BranchSpec(**{**vars(spec), **{field: getattr(radiomics, field) for field in RADIOMICS_CLASSIFIER_FIELDS}})
+    if len(spec.classifiers) != 1:
+        raise ValueError(f"{spec.label}: 분류기가 하나가 아니다 {list(spec.classifiers)}")
     if spec.use_gated_fusion:
         # stage 2 의 입력과 특징 선택은 실행마다 바꿔 재는 자리라 갈래 정의가 아니라 Config 가 정한다.
         if Config.GATED_STAGE2_INPUT not in GATED_STAGE2_INPUTS:

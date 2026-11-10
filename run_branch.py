@@ -1,8 +1,8 @@
 """갈래 하나를 골라 이미 뽑아 둔 특징 CSV 로 학습·평가한다.
 
 `main.py` 는 추출부터 도는 종전 경로 그대로 두고, 갈래 수만큼 추출이 반복되지 않게 이 진입점이 CSV 를 입력으로 받는다.
-갈래 이름 하나가 `FEATURE_SELECTION_METHOD` 와 융합 방식·분류기 후보를 다 정하므로 실행 사이에 `config.py` 를 손으로 고칠 일이 없다.
-Radiomics-only 와 Concatenation fusion 의 분류기는 development 5-fold 로 고르고 그 근거를 CSV 로 남긴다 — test 는 고른 뒤에만 연다.
+갈래 이름 하나가 `FEATURE_SELECTION_METHOD` 와 융합 방식·분류기를 다 정하므로 실행 사이에 `config.py` 를 손으로 고칠 일이 없다.
+분류기와 정칙화는 갈래 정의에 고정된 하나만 fit 한다. 그 값은 `search_classifiers.py` 가 test 를 열기 전에 development 5-fold 로 골랐다.
 """
 
 import argparse
@@ -20,11 +20,10 @@ from config import Config
 from DL_Classification.dl_cls_config import dl_probs_dir
 from data.preprocessor import DataPreprocessor
 from gated_models import run_gated_fusion_analysis
-from trainer.branches import (apply_branch_settings, branch_names, check_input_dimension,
+from trainer.branches import (apply_branch_settings, branch_names, check_input_dimension, classifier_label,
                               default_features_path, get_branch, load_features, load_fold_assignment,
                               split_by_source)
-from trainer.development_cv import (cross_validate, fold_metric_rows, load_dl_predictions, pooled,
-                                    select_classifier, summarize)
+from trainer.development_cv import cross_validate, load_dl_predictions, pooled
 from trainer.train import ModelTrainer
 from utils.data_splitter import DataSplitter
 from utils.ensemble import choose_radiomics_weight, run_ensemble_for_fold
@@ -32,8 +31,6 @@ from utils.file_handler import FileHandler
 from utils.logger import close_logging, setup_logging
 from utils.plotter import ResultPlotter
 
-SELECTION_CSV_NAME = 'classifier_selection.csv'
-SELECTION_SUMMARY_CSV_NAME = 'classifier_selection_summary.csv'
 ENSEMBLE_WEIGHT_CSV_NAME = 'ensemble_weight.csv'
 RUN_SETTINGS_CSV_NAME = 'run_settings.csv'
 
@@ -70,6 +67,7 @@ def write_run_settings(args, spec, features_path, dl_probs_path, dl_development_
         'mode': args.mode,
         'fold_assignment': args.fold_assignment or '',
         'feature_selection': spec.feature_selection,
+        'classifier': classifier_label(spec),
         'lr_c': spec.lr_c,
         'lr_class_weight': spec.lr_class_weight or '',
         'gated_stage2_input': spec.stage2_input if spec.use_gated_fusion else '',
@@ -85,35 +83,11 @@ def resolve_output_dir(branch, dataset_name):
     return os.path.join(Config.BASE_OUTPUT_DIR, dataset_name, branch, timestamp)
 
 
-def choose_classifier(development_df, fold_of_case, spec, output_dir):
-    """development 5-fold 로 후보 중 macro-AUROC 가 가장 높은 분류기를 고르고 근거를 남긴다.
-
-    test 를 열기 전에 도는 유일한 선택 단계다 — 여기서 안 고르면 표를 채울 방법이 test 를 보고 고르는 것밖에 없다.
-    """
-    print(f"\n--- 분류기 선택 (development {len(development_df)} · 후보 {list(spec.classifiers)}) ---")
-    predictions = cross_validate(development_df, fold_of_case, list(spec.classifiers))
-
-    rows = [row for name in spec.classifiers for row in fold_metric_rows(name, predictions[name])]
-    selected = select_classifier(rows, list(spec.classifiers))
-
-    fold_frame = pd.DataFrame(rows)
-    fold_frame['selected'] = fold_frame['model'] == selected
-    fold_frame.to_csv(os.path.join(output_dir, SELECTION_CSV_NAME), index=False)
-
-    summary = summarize(rows)
-    summary['selected'] = summary['model'] == selected
-    summary.to_csv(os.path.join(output_dir, SELECTION_SUMMARY_CSV_NAME), index=False)
-
-    print("\n  development 5-fold 요약 (mean ± sd)")
-    print(summary.to_string(index=False))
-    print(f"\n  선택된 분류기: {selected}")
-    return selected, predictions[selected]
-
-
-def resolve_ensemble_weight(radiomics_predictions, fold_of_case, dl_development_probs_path, output_dir):
+def resolve_ensemble_weight(development_df, fold_of_case, spec, dl_development_probs_path, output_dir):
     """radiomics 확률에 줄 가중치를 development 의 held-out 확률에서 고른다.
 
     test 확률로 고르면 그 뒤의 test 평가가 held-out 이 아니게 되므로, 여는 자리를 development 로 못박아 둔다.
+    radiomics 쪽 held-out 확률은 갈래가 고정한 분류기를 DL 팔과 같은 5-fold 로 돌려 얻는다.
     """
     if Config.ENSEMBLE_RADIOMICS_WEIGHT is not None:
         weight = float(Config.ENSEMBLE_RADIOMICS_WEIGHT)
@@ -122,6 +96,9 @@ def resolve_ensemble_weight(radiomics_predictions, fold_of_case, dl_development_
             raise ValueError(f"ENSEMBLE_RADIOMICS_WEIGHT 가 {weight} 다 — 0 과 1 사이여야 한다")
         print(f"\n--- Ensemble 가중치: {weight:.2f} (Config 에 박아 둔 값) ---")
     else:
+        name = spec.classifiers[0]
+        print(f"\n--- Ensemble 가중치용 development 5-fold ({classifier_label(spec)}) ---")
+        radiomics_predictions = cross_validate(development_df, fold_of_case, [name])[name]
         case_ids, _, y_true, radiomics_proba = pooled(radiomics_predictions)
         dl_case_ids, _, dl_y_true, dl_proba = pooled(load_dl_predictions(dl_development_probs_path, fold_of_case))
         if not np.array_equal(case_ids, dl_case_ids):
@@ -214,7 +191,7 @@ def main():
         print(f"--- {spec.label} 갈래 시작 ---")
         apply_branch_settings(spec, args.mode)
         Config.print_config_summary()
-        print(f"  갈래: {spec.name} ({spec.label})")
+        print(f"  갈래: {spec.name} ({spec.label}) · 분류기 {classifier_label(spec)}")
         print(f"  출력: {output_dir}")
 
         write_run_settings(args, spec, features_path, dl_probs_path, dl_development_probs_path, output_dir)
@@ -223,15 +200,9 @@ def main():
         fold_of_case = load_fold_assignment(args.fold_assignment)
 
         radiomics_weights = None
-        if spec.select_classifier:
-            selected, selected_predictions = choose_classifier(development_df, fold_of_case, spec, output_dir)
-            Config.CLASSIFICATION_MODELS = [selected]
-            if spec.use_ensemble:
-                weight = resolve_ensemble_weight(selected_predictions, fold_of_case,
-                                                 dl_development_probs_path, output_dir)
-                radiomics_weights = {selected: weight}
-        else:
-            print(f"\n  분류기는 구조로 정해져 있어 고르지 않는다: {list(spec.classifiers)}")
+        if spec.use_ensemble:
+            weight = resolve_ensemble_weight(development_df, fold_of_case, spec, dl_development_probs_path, output_dir)
+            radiomics_weights = {spec.classifiers[0]: weight}
 
         if spec.use_gated_fusion:
             run_gated_fusion_analysis(features_df, args.mode, output_dir, fold_of_case)

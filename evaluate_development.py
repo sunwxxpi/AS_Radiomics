@@ -1,4 +1,4 @@
-"""development 322 안에서만 여섯 후보를 견주는 조절용 계측기.
+"""development 310 안에서만 여섯 후보를 견주는 조절용 계측기.
 
 학습 진입점은 development 로 fit 한 뒤 곧바로 test 83 을 평가하므로, 조절의 근거를 만들려면 test 를 안 여는 자리가 따로 있어야 한다.
 여섯 후보를 DL 학습과 **같은** 5-fold 로 갈라 fold 별 세 지표를 내고 C1 · C2 를 판정한다.
@@ -23,12 +23,12 @@ from gated_models.gated_feature_extractor import GatedFeatureExtractor
 from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
 from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
 from stats.metrics import CLASS_LABELS
-from trainer.branches import (GATED_STAGE2_INPUTS, apply_branch_settings, build_fold_splits,
+from trainer.branches import (GATED_STAGE2_INPUTS, apply_branch_settings, build_fold_splits, classifier_label,
                               default_features_path, dl_columns, get_branch, load_features,
                               load_fold_assignment)
 from trainer.development_cv import (FOLD_METRICS, FoldPrediction, align, blend_predictions,
                                     cross_validate, fit_predict_fold, fold_metric_rows,
-                                    load_dl_predictions, pooled, select_classifier, summarize)
+                                    load_dl_predictions, pooled, summarize)
 from trainer.embedding_banks import frame_with_bank, load_banks
 from utils.ensemble import choose_radiomics_weight
 from utils.logger import close_logging, setup_logging
@@ -50,7 +50,7 @@ DEVELOPMENT_PROBS_CSV_NAME = 'development.csv'
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description='development 322 안에서 여섯 후보를 견주는 계측기')
+    parser = argparse.ArgumentParser(description='development 310 안에서 여섯 후보를 견주는 계측기')
     parser.add_argument('--features', default=None,
                         help=f'특징 CSV (기본: {default_features_path(Config.CLASSIFICATION_MODE)})')
     parser.add_argument('--embedding-banks', default=None,
@@ -78,7 +78,6 @@ def default_dl_probs_path():
 
 def run_settings(args, gated_spec):
     """이 실행이 무엇으로 돈 것인지 한 행으로. 요약 CSV 만 보면 갈래 이름이 설정을 설명하지 못한다."""
-    concat = get_branch('concat')
     return pd.DataFrame([{
         'features': args.features,
         'embedding_banks': args.embedding_banks or '',
@@ -87,8 +86,8 @@ def run_settings(args, gated_spec):
         'mode': args.mode,
         'gated_stage2_input': gated_spec.stage2_input,
         'gated_stage2_feature_selection': gated_spec.feature_selection,
-        'concat_lr_c': concat.lr_c,
-        'concat_lr_class_weight': concat.lr_class_weight or '',
+        'radiomics_classifier': classifier_label(get_branch('radiomics')),
+        'concat_classifier': classifier_label(get_branch('concat')),
         'ensemble_radiomics_weight': ('' if Config.ENSEMBLE_RADIOMICS_WEIGHT is None
                                       else Config.ENSEMBLE_RADIOMICS_WEIGHT),
         'ensemble_weight_grid_steps': Config.ENSEMBLE_WEIGHT_GRID_STEPS,
@@ -283,23 +282,16 @@ def run(args, output_dir):
         print(f"\n  test 조건을 흉내 내 잰다 — embedding bank: {args.embedding_banks}")
         print("  fold k 의 성적은 fold k 모델이 그 행을 못 본 채 낸 것이고, 그 fold 의 학습 행은 외운 것이다.")
 
-    selections = []
     predictions_by_key = {}
 
     for key, frame in (('radiomics', radiomics_df), ('concat', development_df)):
         spec = get_branch(key)
         apply_branch_settings(spec, args.mode)
-        print(f"\n=== {spec.label} (후보 {list(spec.classifiers)}) ===")
+        name = spec.classifiers[0]
+        print(f"\n=== {spec.label} ({classifier_label(spec)}) ===")
         # radiomics 갈래는 embedding 을 안 받으므로 bank 를 갈아끼워도 입력이 그대로다.
-        candidate_predictions = cross_validate(frame, fold_of_case, list(spec.classifiers),
-                                               frame_of_fold=None if key == 'radiomics' else frame_of_fold)
-
-        rows = [row for name in spec.classifiers for row in fold_metric_rows(name, candidate_predictions[name])]
-        selected = select_classifier(rows, list(spec.classifiers))
-        for row in rows:
-            selections.append({'branch': spec.label, **row, 'selected': row['model'] == selected})
-        print(f"  선택된 분류기: {selected}")
-        predictions_by_key[key] = candidate_predictions[selected]
+        predictions_by_key[key] = cross_validate(frame, fold_of_case, [name],
+                                                 frame_of_fold=None if key == 'radiomics' else frame_of_fold)[name]
 
     print("\n=== Deep-learning-only ===")
     predictions_by_key['dl'] = load_dl_predictions(args.dl_probs, fold_of_case)
@@ -334,7 +326,6 @@ def run(args, output_dir):
         'run_settings.csv': run_settings(args, gated_spec),
         'fold_metrics.csv': fold_frame,
         'summary.csv': summary,
-        'classifier_selection.csv': pd.DataFrame(selections),
         'criteria.csv': criteria,
         'development_probabilities.csv': probability_rows(ordered_keys, fold_of_case),
     }
