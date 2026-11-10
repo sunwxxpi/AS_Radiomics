@@ -1,12 +1,15 @@
 """Gated fusion 을 인코더까지 열어 학습한다 — 제안 모델이 DL 헤드의 천장 밖으로 나가는 유일한 길.
 
-fold 5개로 조기 종료 epoch 을 정하고 그 중앙값으로 development 전체를 다시 학습해, 그 한 벌로 test 를 추론한다.
-낸 CSV 두 개는 `run_branch.py` 가 내는 것과 이름·컬럼이 같아 통계 계층이 그대로 읽는다.
+fold 5개로 조기 종료 epoch 을 정하고 그 중앙값으로 development 전체를 다시 학습한다.
+test 는 `--stage test` 만 그 refit 한 벌로 연다. 학습 단계에 묶이면 설정을 고르기 전에 후보마다 test 가 열린다.
+test 추론이 낸 CSV 두 개는 `run_branch.py` 가 내는 것과 이름·컬럼이 같아 통계 계층이 그대로 읽는다.
 `--smoke-test` 는 몇 케이스짜리 가짜 데이터와 작은 인코더로 한 바퀴 돌려 배선만 본다 — 성적에 뜻이 없다.
 """
 
 import argparse
+import contextlib
 import datetime
+import fcntl
 import functools
 import math
 import os
@@ -15,13 +18,15 @@ import traceback
 
 import numpy as np
 import pandas as pd
+import torch
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
 from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
                                      END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, MODEL_NAME,
-                                     PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, EndToEndGatedTrainer, build_stub_encoder)
+                                     PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, REFIT_CHECKPOINT_NAME,
+                                     EndToEndGatedTrainer, build_stub_encoder)
 from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import (default_features_path, file_sha256, get_branch, load_features,
@@ -33,6 +38,8 @@ GATE_NORMS_CSV_NAME = 'gate_weight_norms.csv'
 FOLD_METRICS_CSV_NAME = 'fold_metrics.csv'
 PREDICTIONS_CSV_NAME = 'test_cases_prediction_results.csv'
 SUMMARY_CSV_NAME = 'model_validation_summary.csv'
+RECORDS_LOCK_NAME = 'records.lock'
+STAGES = ('folds', 'refit', 'test', 'all')
 
 SMOKE_CASES_PER_CLASS = 5
 SMOKE_IMAGE_SHAPE = (8, 12, 12)
@@ -54,9 +61,10 @@ def parse_args():
                         help='development 의 fold 배정 CSV (기본: DL 가중치 디렉토리의 cls_fold_assignment.csv)')
     parser.add_argument('--output-dir', default=None,
                         help=f'기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/gated_end_to_end/<타임스탬프>')
-    parser.add_argument('--stage', default='folds', choices=('folds', 'refit', 'all'),
-                        help='folds: 5-fold 만, refit: 남긴 best epoch 으로 refit 과 test 추론, all: 둘 다. '
-                             'folds 와 refit 을 나눠 돌리려면 두 실행에 같은 --output-dir 을 준다')
+    parser.add_argument('--stage', default='folds', choices=STAGES,
+                        help='folds: 5-fold 만, refit: 남긴 best epoch 으로 development 전체 refit, '
+                             'test: 그 refit 가중치로 test 추론, all: folds 와 refit. '
+                             '단계를 나눠 돌리려면 모든 실행에 같은 --output-dir 을 준다')
     parser.add_argument('--folds', default=None,
                         help='돌릴 fold 번호를 쉼표로. 기본은 전부')
     parser.add_argument('--encoder-init', default='dl', choices=list(ENCODER_INITS),
@@ -86,7 +94,7 @@ def config_overrides(args):
 def parse_folds(text, stage):
     """`--folds` 를 번호 목록으로. 단계와 안 맞는 조합은 여기서 멈춘다 — fold 하나가 GPU 로 몇 시간이다.
 
-    `refit` 은 fold 를 안 돌고, `all` 은 다섯 fold 의 중앙값으로 종료 epoch 을 정하므로 일부만 받으면 학습을 다 마친 뒤에야 걸린다.
+    `refit` · `test` 는 fold 를 안 돌고, `all` 은 다섯 fold 의 중앙값으로 종료 epoch 을 정하므로 일부만 받으면 학습을 다 마친 뒤에야 걸린다.
     """
     if text is None:
         return None
@@ -95,8 +103,8 @@ def parse_folds(text, stage):
     if not folds:
         raise ValueError(f"--folds 에서 fold 번호를 못 읽었다: {text}")
 
-    if stage == 'refit':
-        raise ValueError("--stage refit 은 fold 를 안 돌므로 --folds 가 뜻이 없다")
+    if stage in ('refit', 'test'):
+        raise ValueError(f"--stage {stage} 은 fold 를 안 돌므로 --folds 가 뜻이 없다")
     every = list(range(1, Config.DL_NUM_FOLDS + 1))
     if stage == 'all' and sorted(folds) != every:
         raise ValueError(f"--stage all 은 fold {every} 가 다 있어야 refit 까지 간다 — "
@@ -165,6 +173,39 @@ def run_settings(args, trainer, encoder_init):
         'random_seed': trainer.random_seed,
         'epoch_loss_aggregation': EPOCH_LOSS_AGGREGATION,
     }
+
+
+@contextlib.contextmanager
+def record_lock(output_dir):
+    """이 자리의 기록 CSV 를 읽고 다시 쓰는 동안 잡는다. fold 를 나눠 맡은 프로세스끼리 안 잠그면 늦게 쓴 쪽이 먼저 쓴 fold 를 지운다."""
+    with open(os.path.join(output_dir, RECORDS_LOCK_NAME), 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def complete_fold_records(path, settings):
+    """refit 종료 epoch 을 정하는 fold 기록. 다섯 fold 가 다 있고 이번과 같은 설정으로 돈 것이어야 한다."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"fold 별 best epoch 을 찾을 수 없다: {path} — --stage folds 를 먼저 돌린다. "
+                                f"이미 돌렸다면 그 실행의 출력 디렉토리를 --output-dir 로 준다 — "
+                                f"기본값은 실행마다 새 타임스탬프 자리라 앞 실행의 기록이 안 보인다")
+    recorded = pd.read_csv(path)
+    # fold 하나만 돌린 실행의 기록으로 refit 하면 그 fold 의 epoch 이 중앙값 자리를 차지한다.
+    if sorted(recorded['fold']) != sorted(range(1, Config.DL_NUM_FOLDS + 1)):
+        raise RuntimeError(f"{path} 에 fold {sorted(recorded['fold'])} 만 있다 — "
+                           f"{Config.DL_NUM_FOLDS} 개가 다 있어야 종료 epoch 을 정할 수 있다")
+    check_recorded_settings(recorded, settings, path)
+    return recorded
+
+
+def check_refit_checkpoint(path, end_epoch):
+    """test 를 여는 가중치가 지금 fold 기록이 정하는 refit 의 것인지 본다. fold 를 다시 돌린 뒤 refit 을 빠뜨리면 옛 refit 이 test 를 연다."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"refit 가중치가 없다: {path} — --stage refit 을 먼저 돌린다")
+    epoch = torch.load(path, map_location='cpu', weights_only=False)['epoch']
+    if epoch != end_epoch:
+        raise RuntimeError(f"{path} 는 {epoch} epoch 까지 학습한 refit 인데 fold 기록이 정하는 종료 epoch 은 "
+                           f"{end_epoch} 다 — --stage refit 을 다시 돌린다")
 
 
 def merge_fold_rows(path, rows, key, check=None):
@@ -310,20 +351,22 @@ def run(args, output_dir):
     gate_norms_path = os.path.join(output_dir, GATE_NORMS_CSV_NAME)
 
     if args.stage in ('folds', 'all'):
-        check_existing_records(output_dir, fold_of_case, folds, settings)
+        with record_lock(output_dir):
+            check_existing_records(output_dir, fold_of_case, folds, settings)
         print("\n--- stage 1: fold 학습 ---")
         fold_results = trainer.train_with_cv(development_df, fold_of_case, folds)
         gate_rows = [{'model': f"fold {result['fold']}", **result.pop('gate')} for result in fold_results]
         predictions = [result.pop('prediction') for result in fold_results]
 
         probabilities_path = os.path.join(output_dir, DEVELOPMENT_PROBS_CSV_NAME)
-        merge_fold_rows(probabilities_path, probability_rows(predictions), 'fold',
-                        check=lambda frame: check_split_agreement(frame, fold_of_case, probabilities_path))
-        metrics = merge_fold_rows(os.path.join(output_dir, FOLD_METRICS_CSV_NAME),
-                                  fold_metric_rows(MODEL_NAME, predictions), 'fold')
-        merge_fold_rows(gate_norms_path, gate_rows, 'model')
-        # refit 을 여는 파일이라 나머지가 다 선 뒤에 쓴다 — 앞에서 멈춘 실행의 기록으로 refit 이 돌면 안 된다.
-        merge_fold_rows(fold_epochs_path, [{**result, **settings} for result in fold_results], 'fold')
+        with record_lock(output_dir):
+            merge_fold_rows(probabilities_path, probability_rows(predictions), 'fold',
+                            check=lambda frame: check_split_agreement(frame, fold_of_case, probabilities_path))
+            metrics = merge_fold_rows(os.path.join(output_dir, FOLD_METRICS_CSV_NAME),
+                                      fold_metric_rows(MODEL_NAME, predictions), 'fold')
+            merge_fold_rows(gate_norms_path, gate_rows, 'model')
+            # refit 을 여는 파일이라 나머지가 다 선 뒤에 쓴다 — 앞에서 멈춘 실행의 기록으로 refit 이 돌면 안 된다.
+            merge_fold_rows(fold_epochs_path, [{**result, **settings} for result in fold_results], 'fold')
         print(f"  fold 별 best epoch: {[result['best_epoch'] for result in fold_results]}")
 
         print("\n--- held-out fold 성적 (mean ± sd) ---")
@@ -334,25 +377,21 @@ def run(args, output_dir):
             print("  다만 그 fold 의 held-out 라벨이 인코더 초기 가중치와 종료 epoch 을 양쪽 다 골랐다 — "
                   "계측기의 여섯 갈래보다 이만큼 낙관적이다.")
 
-    if args.stage in ('refit', 'all'):
-        if not os.path.exists(fold_epochs_path):
-            raise FileNotFoundError(f"fold 별 best epoch 을 찾을 수 없다: {fold_epochs_path} — --stage folds 를 먼저 돌린다. "
-                                    f"이미 돌렸다면 그 실행의 출력 디렉토리를 --output-dir 로 준다 — "
-                                    f"기본값은 실행마다 새 타임스탬프 자리라 앞 실행의 기록이 안 보인다")
-        recorded = pd.read_csv(fold_epochs_path)
-        # fold 하나만 돌린 실행의 기록으로 refit 하면 그 fold 의 epoch 이 중앙값 자리를 차지한다.
-        if sorted(recorded['fold']) != sorted(range(1, Config.DL_NUM_FOLDS + 1)):
-            raise RuntimeError(f"{fold_epochs_path} 에 fold {sorted(recorded['fold'])} 만 있다 — "
-                               f"{Config.DL_NUM_FOLDS} 개가 다 있어야 종료 epoch 을 정할 수 있다")
-        check_recorded_settings(recorded, settings, fold_epochs_path)
+    if args.stage in ('refit', 'test', 'all'):
+        end_epoch = refit_end_epoch(list(complete_fold_records(fold_epochs_path, settings)['best_epoch']))
 
-        end_epoch = refit_end_epoch(list(recorded['best_epoch']))
+    if args.stage in ('refit', 'all'):
         print(f"\n--- stage 2: development {len(development_df)}행 refit (종료 epoch {end_epoch}) ---")
         model_path, gate = trainer.refit(development_df, end_epoch)
-        merge_fold_rows(gate_norms_path, [{'model': 'refit', **gate}], 'model')
+        with record_lock(output_dir):
+            merge_fold_rows(gate_norms_path, [{'model': 'refit', **gate}], 'model')
         print(f"  refit 완료: {model_path}")
 
-        print(f"\n--- test {len(test_df)}행 추론 ---")
+    if args.stage == 'test':
+        model_path = os.path.join(output_dir, REFIT_CHECKPOINT_NAME)
+        check_refit_checkpoint(model_path, end_epoch)
+        trainer.fit_refit_scaler(development_df)
+        print(f"\n--- test {len(test_df)}행 추론 (refit 종료 epoch {end_epoch}) ---")
         case_ids, y_true, y_proba = trainer.predict(test_df, model_path)
         save_test_predictions(output_dir, case_ids, y_true, y_proba)
 

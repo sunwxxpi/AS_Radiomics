@@ -27,6 +27,7 @@ from trainer.branches import build_fold_splits, radiomics_columns, select_folds
 from trainer.development_cv import FoldPrediction
 
 REFIT_TAG = 'refit'
+REFIT_CHECKPOINT_NAME = 'refit_model.pth'
 ENCODER_INITS = ('dl', 'coca')
 
 # 체크포인트 옆에 놓이는 이 둘이 체크포인트의 내력이다 — 어느 특징 CSV 로 학습했고 어느 fold 를 held-out 으로 뒀는지.
@@ -360,7 +361,7 @@ class EndToEndGatedTrainer:
         return total_loss / total_weight, 100.0 * correct / seen
 
     def _checkpoint_path(self, tag):
-        name = 'refit_model.pth' if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'
+        name = REFIT_CHECKPOINT_NAME if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'
         return os.path.join(self.output_dir, name)
 
     def _predict_loader(self, model, loader, description):
@@ -457,9 +458,8 @@ class EndToEndGatedTrainer:
             raise ValueError(f"refit 종료 epoch 이 {end_epoch} 이다")
 
         self._seed_run()
-        data = self.prepare_data(development_df)
+        data = self.fit_refit_scaler(development_df)
         indices = np.arange(len(development_df))
-        self.fit_scaler(data['X_radiomics'], REFIT_TAG)
         train_loader = self._loader(data, indices, self.train_transform, shuffle=True)
 
         model = self._build_model(data, REFIT_TAG)
@@ -475,6 +475,12 @@ class EndToEndGatedTrainer:
         path = self._checkpoint_path(REFIT_TAG)
         torch.save({'model_state_dict': model.state_dict(), 'epoch': end_epoch}, path)
         return path, modality_weight_norms(model)
+
+    def fit_refit_scaler(self, development_df):
+        """refit 이 맞추는 그 행으로 radiomics 스케일러를 맞춘다. refit 과 다른 프로세스에서 test 를 추론할 때도 이것을 부른다."""
+        data = self.prepare_data(development_df)
+        self.fit_scaler(data['X_radiomics'], REFIT_TAG)
+        return data
 
     def predict(self, features_df, checkpoint_path):
         """맞춰 둔 스케일러와 체크포인트로 확률을 낸다. 행 순서는 넘긴 프레임 그대로다."""
