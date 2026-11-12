@@ -77,13 +77,14 @@ crop 창이 같으면 영상이 같아 임베딩도 바이트 동일이어야 �
   `None` 으로 바꾸면 development 의 held-out 확률에서 macro-AUROC 가 가장 높은 가중치를 고르고, 그때는 `probs/development.csv` 도 선행 조건이다.
 - **`gated` 의 stage 2 는 네 입력 중 하나를 받는다.** `fused` 는 gate 를 막 통과한 427, `penultimate` 는 분류 헤드의 마지막 선형층 직전 128,
   `hidden1` 은 헤드의 첫 은닉 블록 직후 256, `penultimate_radiomics` 는 그 128 에 radiomics 107 을 다시 붙인 235 다.
-  기본값은 원고 명세 그대로인 `fused` + `lasso` 다. 계측기는 `--gated-stage2-input` · `--gated-stage2-selection` 으로 받는다.
+  기본값은 원고 명세 그대로인 `fused` + `lasso` 다.
 - 갈래마다 분류기 입력 차원을 실측해 `none` 인 갈래가 107·427 이 아니면 멈춘다.
 
 `evaluate_development.py` 는 test 를 열지 않고 여섯 후보를 development 322 안에서만 견준다.
 DL 학습과 **같은** 5-fold 로 갈라 fold 별 accuracy · macro-F1 · macro-AUROC 를 낸다.
 C1(제안 모델이 세 지표 다 1위) · C2(융합 4개가 단일 모달 2개보다 macro-AUROC 높음)를 판정한다.
 `dl_cls_test.py --stage development` 가 만든 확률 CSV 가 DL-only 행이라 그것이 선행 조건이다.
+gated 두 갈래는 다시 학습하지 않고 `search_gated.py` 가 고른 stage 1 의 fold held-out 출력과 `evaluate_gated_stacking.py` 가 고른 stage 2 설정(`--gated-stage2-dir`)을 읽는다.
 C3 는 test 확률 위의 부트스트랩 검정이라 여기서 판정하지 않는다.
 `run_settings.csv` 에 이 실행이 무엇으로 돈 것인지 한 행으로 남는다 — 요약 CSV 의 갈래 이름만으로는 설정을 알 수 없다.
 

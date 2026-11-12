@@ -2,6 +2,7 @@
 
 학습 진입점은 development 로 fit 한 뒤 곧바로 test 83 을 평가하므로, 조절의 근거를 만들려면 test 를 안 여는 자리가 따로 있어야 한다.
 여섯 후보를 DL 학습과 **같은** 5-fold 로 갈라 fold 별 세 지표를 내고 C1 · C2 를 판정한다.
+gated 두 갈래는 다시 학습하지 않는다. `search_gated.py` 가 고른 stage 1 의 fold held-out 출력과 `evaluate_gated_stacking.py` 가 고른 stage 2 설정을 읽는다.
 test 행은 읽는 즉시 버리므로 몇 번을 돌려도 test 재관측이 아니다.
 """
 
@@ -13,21 +14,17 @@ import traceback
 
 import numpy as np
 import pandas as pd
-from torch.utils.data import DataLoader
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
 from DL_Classification.dl_cls_config import dl_probs_dir
-from gated_models.gated_feature_extractor import GatedFeatureExtractor
-from gated_models.gated_pipeline import GATED_MODEL_CONFIG, GATED_RANDOM_SEED, GATED_TRAIN_CONFIG
-from gated_models.gated_trainer import GatedFusionDataset, GatedFusionTrainer
+from evaluate_gated_stacking import RUN_SETTINGS_CSV_NAME as STAGE2_RUN_SETTINGS_CSV_NAME
+from gated_models.stacking import cross_fit, extra_streams, head_predictions, load_stage1_outputs, stack_inputs
 from stats.metrics import CLASS_LABELS
-from trainer.branches import (GATED_STAGE2_INPUTS, apply_branch_settings, build_fold_splits, classifier_label,
-                              default_features_path, dl_columns, get_branch, load_features,
-                              load_fold_assignment)
-from trainer.development_cv import (FOLD_METRICS, FoldPrediction, align, blend_predictions,
-                                    cross_validate, fit_predict_fold, fold_metric_rows,
+from trainer.branches import (apply_branch_settings, classifier_label, default_features_path, dl_columns, file_sha256,
+                              get_branch, load_features, load_fold_assignment)
+from trainer.development_cv import (FOLD_METRICS, align, blend_predictions, cross_validate, fold_metric_rows,
                                     load_dl_predictions, pooled, summarize)
 from trainer.embedding_banks import frame_with_bank, load_banks
 from utils.ensemble import choose_radiomics_weight
@@ -40,11 +37,11 @@ CANDIDATES = [
     ('ensemble', 'Ensemble'),
     ('concat', 'Concatenation fusion'),
     ('gated_mlp', 'Gated fusion-MLP'),
-    ('gated_lasso_lr', 'Gated fusion-Lasso-LR'),
+    ('proposed', 'Proposed (two-stage gated)'),
 ]
 SINGLE_MODAL = ('Radiomics-only', 'Deep-learning-only')
-FUSION = ('Ensemble', 'Concatenation fusion', 'Gated fusion-MLP', 'Gated fusion-Lasso-LR')
-PROPOSED = 'Gated fusion-Lasso-LR'
+FUSION = ('Ensemble', 'Concatenation fusion', 'Gated fusion-MLP', 'Proposed (two-stage gated)')
+PROPOSED = 'Proposed (two-stage gated)'
 
 DEVELOPMENT_PROBS_CSV_NAME = 'development.csv'
 
@@ -64,11 +61,9 @@ def parse_args():
                         choices=Config.get_available_classification_modes())
     parser.add_argument('--output-dir', default=None,
                         help=f'기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/development_eval/<타임스탬프>')
-    parser.add_argument('--gated-stage2-input', default=Config.GATED_STAGE2_INPUT, choices=list(GATED_STAGE2_INPUTS),
-                        help='fused: gate 통과 직후, penultimate: 분류 헤드 마지막 선형층 직전')
-    parser.add_argument('--gated-stage2-selection', default=Config.GATED_STAGE2_FEATURE_SELECTION,
-                        choices=Config.get_available_feature_methods(),
-                        help='gated stage 2 의 특징 선택')
+    parser.add_argument('--gated-stage2-dir', default=None,
+                        help='고른 gated stage 1 위의 evaluate_gated_stacking.py 출력 디렉토리 '
+                             f'(기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/gated_search_modal/stage2)')
     return parser.parse_args()
 
 
@@ -76,7 +71,7 @@ def default_dl_probs_path():
     return os.path.join(dl_probs_dir(Config.DL_COMMENT_WRITER), DEVELOPMENT_PROBS_CSV_NAME)
 
 
-def run_settings(args, gated_spec):
+def run_settings(args, gated_settings):
     """이 실행이 무엇으로 돈 것인지 한 행으로. 요약 CSV 만 보면 갈래 이름이 설정을 설명하지 못한다."""
     return pd.DataFrame([{
         'features': args.features,
@@ -84,8 +79,10 @@ def run_settings(args, gated_spec):
         'dl_probs': args.dl_probs,
         'fold_assignment': args.fold_assignment or '',
         'mode': args.mode,
-        'gated_stage2_input': gated_spec.stage2_input,
-        'gated_stage2_feature_selection': gated_spec.feature_selection,
+        'gated_stage2_dir': os.path.abspath(args.gated_stage2_dir),
+        'gated_stage1_dir': gated_settings['stage1_dir'],
+        'gated_stage2_input_set': gated_settings['input_set'],
+        'gated_stage2_C': gated_settings['C'],
         'radiomics_classifier': classifier_label(get_branch('radiomics')),
         'concat_classifier': classifier_label(get_branch('concat')),
         'ensemble_radiomics_weight': ('' if Config.ENSEMBLE_RADIOMICS_WEIGHT is None
@@ -122,85 +119,26 @@ def weighted_ensemble(radiomics, dl, steps, pinned=None):
     return blend_predictions(radiomics, dl, weight_of_fold), weight_of_fold
 
 
-def gated_predictions(development_df, fold_of_case, output_dir, spec, banks=None):
-    """gated stage 1 을 fold 마다 학습해 GatedMLP 와 stage 2 분류기의 held-out 예측을 낸다.
+def gated_predictions(stage2_dir, features_path, fold_of_case, radiomics_predictions):
+    """고른 gated stage 1 의 융합 헤드와 그 위 stage 2 stacking 의 fold held-out 예측. `(헤드 예측, stage 2 예측, 설정 행)` 을 돌려준다.
 
-    조기 종료는 DL 팔과 같게 그 fold 의 held-out 을 검증으로 쓴다 — 여섯 갈래가 같은 조건이어야 fold 별 성적을 견줄 수 있다.
-    fold 마다 stage 2 의 입력이 달라지므로 스케일러도 그 fold 의 train 으로 다시 맞춘 뒤 추출한다.
-    `banks` 를 주면 fold 마다 그 fold 모델의 embedding 으로 stage 1 부터 다시 학습한다 — bank 가 다르면 stage 1 도 다른 입력을 본 것이다.
+    stage 2 는 고른 입력 묶음과 `C` 로 같은 fold 에서 다시 cross-fit 한다. 고르는 일은 하지 않는다.
+    `radiomics_predictions` 는 입력 묶음이 Radiomics-only 확률을 받을 때만 쓴다.
     """
-    gated_dir = os.path.join(output_dir, 'gated')
-    os.makedirs(gated_dir, exist_ok=True)
+    settings = pd.read_csv(os.path.join(stage2_dir, STAGE2_RUN_SETTINGS_CSV_NAME)).iloc[0]
+    if settings['features_sha256'] != file_sha256(features_path):
+        raise RuntimeError(f"{stage2_dir} 의 stage 2 는 다른 특징 CSV 위에서 골랐다 — 여섯 갈래가 같은 입력을 봐야 한다")
 
-    def new_trainer(directory):
-        os.makedirs(directory, exist_ok=True)
-        return GatedFusionTrainer(
-            model_config=dict(GATED_MODEL_CONFIG),
-            train_config=dict(GATED_TRAIN_CONFIG),
-            output_dir=directory,
-            random_seed=GATED_RANDOM_SEED
-        )
-
-    shared_trainer = None
-    fold_results = []
-    if banks is None:
-        shared_trainer = new_trainer(gated_dir)
-        fold_results = shared_trainer.train_with_cv(development_df, fold_of_case)
-
-    splits = build_fold_splits(development_df, fold_of_case)
-    mlp_predictions = []
-    stage2_predictions = []
-    for fold, (train_idx, val_idx) in splits:
-        if banks is None:
-            trainer, model_dir, frame = shared_trainer, gated_dir, development_df
-        else:
-            frame = frame_with_bank(development_df, banks[fold])
-            model_dir = os.path.join(gated_dir, f'bank_{fold}')
-            trainer = new_trainer(model_dir)
-            fold_results.extend(trainer.train_with_cv(frame, fold_of_case, folds=[fold]))
-
-        model_path = os.path.join(model_dir, f'fold_{fold}_best_model.pth')
-        if not os.path.exists(model_path):
-            raise FileNotFoundError(f"fold {fold} 의 stage 1 체크포인트가 없다: {model_path}")
-
-        data = trainer.prepare_data(frame)
-        case_ids = np.asarray(frame['case_id'], dtype=object)
-
-        trainer.fit_scalers(data['X_radiomics'][train_idx], data['X_dl'][train_idx], fold)
-        X_rad_val, X_dl_val = trainer.apply_scalers(data['X_radiomics'][val_idx], data['X_dl'][val_idx])
-
-        val_loader = DataLoader(
-            GatedFusionDataset(X_rad_val, X_dl_val, data['y'][val_idx]),
-            batch_size=GATED_TRAIN_CONFIG['batch_size'],
-            shuffle=False,
-            num_workers=4
-        )
-        stage1 = trainer.evaluate_final_performance(val_loader, model_path, fold)
-        if stage1 is None:
-            raise RuntimeError(f"fold {fold}: stage 1 모델로 검증 fold 를 평가하지 못했다")
-
-        mlp_predictions.append(FoldPrediction(
-            fold=fold,
-            case_ids=case_ids[val_idx],
-            y_true=data['y'][val_idx],
-            y_proba=stage1['probabilities']
-        ))
-
-        extractor = GatedFeatureExtractor(
-            model_path=model_path,
-            model_config=trainer.model_config,
-            scaler_radiomics=trainer.scaler_radiomics,
-            scaler_dl=trainer.scaler_dl,
-            feature_source=spec.stage2_input
-        )
-        fused_df = extractor.extract_features_from_dataframe(frame, use_fitted_scaler=True)
-        fused_df = fused_df.drop(columns=['data_source'], errors='ignore').set_index('case_id')
-
-        stage2 = fit_predict_fold(fused_df.iloc[train_idx], fused_df.iloc[val_idx],
-                                  list(spec.classifiers), fold)
-        stage2_predictions.append(stage2[spec.classifiers[0]])
-
-    return mlp_predictions, stage2_predictions, fold_results
+    outputs = load_stage1_outputs(settings['stage1_dir'], fold_of_case)
+    radiomics_only = None
+    if settings['input_set'] == 'external':
+        case_ids, folds, y_true, radiomics_only = pooled(radiomics_predictions)
+        if not (np.array_equal(case_ids, outputs['case_ids']) and np.array_equal(folds, outputs['folds'])
+                and np.array_equal(y_true, outputs['y'])):
+            raise RuntimeError("Radiomics-only 의 held-out 행이 stage 1 의 것과 케이스 · fold · 라벨에서 다르다")
+    X = stack_inputs(outputs['head'], extra_streams(outputs, settings['input_set'], radiomics_only))
+    stage2 = cross_fit(X, outputs['y'], outputs['folds'], outputs['case_ids'], float(settings['C']))
+    return head_predictions(outputs), stage2, settings
 
 
 def probability_rows(predictions_by_key, fold_of_case):
@@ -305,14 +243,10 @@ def run(args, output_dir):
                  ).to_csv(os.path.join(output_dir, 'ensemble_weights.csv'), index=False)
 
     print("\n=== Gated fusion ===")
-    gated_spec = get_branch('gated')
-    apply_branch_settings(gated_spec, args.mode)
-    print(f"  stage 2 입력: {gated_spec.stage2_input} · 특징 선택 {gated_spec.feature_selection}")
-    mlp_predictions, stage2_predictions, fold_results = gated_predictions(
-        development_df, fold_of_case, output_dir, gated_spec, banks)
-    predictions_by_key['gated_mlp'] = mlp_predictions
-    predictions_by_key['gated_lasso_lr'] = stage2_predictions
-    pd.DataFrame(fold_results).to_csv(os.path.join(output_dir, 'gated_fold_best_epochs.csv'), index=False)
+    predictions_by_key['gated_mlp'], predictions_by_key['proposed'], gated_settings = gated_predictions(
+        args.gated_stage2_dir, args.features, fold_of_case, predictions_by_key['radiomics'])
+    print(f"  stage 1: {gated_settings['stage1_dir']}")
+    print(f"  stage 2: 입력 {gated_settings['input_set']} · C={gated_settings['C']:g}")
 
     label_of_key = dict(CANDIDATES)
     fold_rows = [row for key, _ in CANDIDATES
@@ -323,7 +257,7 @@ def run(args, output_dir):
 
     ordered_keys = {key: predictions_by_key[key] for key, _ in CANDIDATES}
     outputs = {
-        'run_settings.csv': run_settings(args, gated_spec),
+        'run_settings.csv': run_settings(args, gated_settings),
         'fold_metrics.csv': fold_frame,
         'summary.csv': summary,
         'criteria.csv': criteria,
@@ -344,9 +278,9 @@ def main():
     args = parse_args()
     args.features = args.features or default_features_path(args.mode)
     args.dl_probs = args.dl_probs or default_dl_probs_path()
-    # 갈래 설정을 읽기 전에 반영한다 — get_branch 가 이 두 값을 보고 gated 갈래를 만든다.
-    Config.GATED_STAGE2_INPUT = args.gated_stage2_input
-    Config.GATED_STAGE2_FEATURE_SELECTION = args.gated_stage2_selection
+    dataset_name = os.path.basename(os.path.dirname(os.path.abspath(args.features)))
+    args.gated_stage2_dir = args.gated_stage2_dir or os.path.join(Config.BASE_OUTPUT_DIR, dataset_name,
+                                                                  'gated_search_modal', 'stage2')
 
     if not os.path.exists(args.features):
         raise FileNotFoundError(f"특징 CSV 를 찾을 수 없다: {args.features} — extract_features.py 를 먼저 돌린다")
@@ -354,13 +288,11 @@ def main():
         raise FileNotFoundError(
             f"embedding bank 를 찾을 수 없다: {args.embedding_banks} — extract_embedding_banks.py 를 먼저 돌린다"
         )
-    # 두 번의 5-fold 를 다 돌고 나서 걸리면 그 학습이 통째로 버려진다.
     if not os.path.exists(args.dl_probs):
         raise FileNotFoundError(
             f"DL 팔의 development 확률을 찾을 수 없다: {args.dl_probs} — dl_cls_test.py 를 --stage development 로 먼저 돌린다"
         )
 
-    dataset_name = os.path.basename(os.path.dirname(os.path.abspath(args.features)))
     timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
     output_dir = args.output_dir or os.path.join(Config.BASE_OUTPUT_DIR, dataset_name,
                                                  'development_eval', timestamp)
