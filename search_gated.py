@@ -1,7 +1,7 @@
 """Gated fusion-MLP 의 stage 1 설정 7개를 development 5-fold 로 재고, 고른 설정과 그 gate-off 대조를 refit 하고 stage 2 를 고른다.
 
-설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, 그 설정 위에서 고른 stage 2 의 fold held-out macro-AUROC 평균으로 고른다. 동률이면 앞선 후보다.
-제안 모델의 출력은 stage 2 라, stage 1 헤드 성적으로 고르면 제안 모델이 가장 좋은 설정을 놓친다.
+설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, 그 설정 위에서 고른 stage 2 의 세 지표(accuracy · macro-F1 · macro-AUROC)의 평균 순위로 고른다.
+동률이면 앞선 후보다. 제안 모델의 출력은 stage 2 라, stage 1 헤드 성적으로 고르면 제안 모델이 가장 좋은 설정을 놓친다.
 gate-off 는 같은 설정에서 gate 만 0.5 로 고정한 실행이고 `<설정>_gateoff` 자리에 놓인다. 고르는 대상이 아니다.
 `pilot` 단계는 기본값과 그 gate-off 만 돌려 G1 을 판정하고, 못 넘으면 뒤 단계로 가지 않는다.
 fold 하나가 job 하나이고 `--gpus` 의 GPU 마다 job 을 하나씩 꺼낸다. 기록과 가중치가 다 있는 fold 는 다시 부를 때 건너뛴다.
@@ -56,12 +56,13 @@ STAGE1_SELECTION_CSV_NAME = 'stage1_selection.csv'
 GATE_ABLATION_CSV_NAME = 'gate_ablation.csv'
 SELECTION_CSV_NAME = 'selection.csv'
 STAGE2_DIR_NAME = 'stage2'
+SELECTION_METRICS = ('accuracy', 'macro_f1', 'macro_auroc')
 
 
 def parse_args():
     parser = argparse.ArgumentParser(description='Gated fusion stage 1 설정 탐색과 gate-off 대조 (development 5-fold)')
     parser.add_argument('--gpus', nargs='+', required=True,
-                        help='nvidia-smi 번호. job 을 꺼내는 순서이고 refit 은 첫 GPU 에서 돈다')
+                        help='nvidia-smi 번호. fold 와 refit job 을 이 순서로 하나씩 꺼낸다')
     parser.add_argument('--steps', nargs='+', default=list(STEPS), choices=STEPS)
     parser.add_argument('--output-dir', default=None,
                         help=f'기본: {Config.BASE_OUTPUT_DIR}/<데이터셋 이름>/gated_search_modal. 다시 부를 때 같은 자리를 준다')
@@ -142,7 +143,7 @@ def run_jobs(jobs, gpus, runner):
     for thread in threads:
         thread.join()
     if failed:
-        raise RuntimeError(f"실패한 fold job: {sorted(failed)}")
+        raise RuntimeError(f"실패한 job: {sorted(failed)}")
 
 
 def log(message):
@@ -246,8 +247,9 @@ def stage1_table(root):
 
 
 def select_setting(stage1, stage2_of_setting):
-    """설정마다 고른 stage 2 후보의 5-fold 평균 macro-AUROC 이 가장 높은 설정을 고른다. `(표, 고른 설정)` 을 돌려준다.
+    """설정마다 고른 stage 2 후보의 5-fold 평균 지표로 설정을 고른다. `(표, 고른 설정)` 을 돌려준다.
 
+    accuracy · macro-F1 · macro-AUROC 각각의 설정 간 순위를 평균해 가장 앞선 설정이다. macro-AUROC 하나로는 0.001 안에서 갈리는 설정이 여럿이다.
     `stage2_of_setting` 은 설정마다 `evaluate_gated_stacking.py` 가 남긴 stage 2 선택 표다.
     """
     absent = [name for name in stage1['setting'] if name not in stage2_of_setting]
@@ -259,8 +261,10 @@ def select_setting(stage1, stage2_of_setting):
     table['stage2_model'] = [row['model'] for row in chosen_rows]
     for metric in ('accuracy_mean', 'macro_f1_mean', 'macro_auroc_mean', 'macro_auroc_sd'):
         table[f'stage2_{metric}'] = [row[metric] for row in chosen_rows]
-    # idxmax 는 최댓값이 여럿이면 앞선 행을 준다.
-    chosen = table.loc[table['stage2_macro_auroc_mean'].idxmax(), 'setting']
+    ranked = [f'stage2_{metric}_mean' for metric in SELECTION_METRICS]
+    table['stage2_mean_rank'] = table[ranked].rank(ascending=False).mean(axis=1)
+    # idxmin 은 최솟값이 여럿이면 앞선 행을 준다.
+    chosen = table.loc[table['stage2_mean_rank'].idxmin(), 'setting']
     table['selected'] = table['setting'] == chosen
     return table, chosen
 
@@ -361,8 +365,14 @@ def run(args, root, log_dir):
         print_table(f"{chosen} 대 gate-off (fold held-out macro-AUROC)", ablation)
 
     if 'refit' in args.steps:
-        for name in (chosen, gate_off(chosen)):
-            log(f"{name} 의 refit 종료 epoch: {refit(root, name, args.gpus[0], log_dir)}")
+        def refit_runner(name, gpu):
+            try:
+                log(f"{name} 의 refit 종료 epoch: {refit(root, name, gpu, log_dir)}")
+            except RuntimeError as error:
+                log(str(error))
+                return 1
+            return 0
+        run_jobs([chosen, gate_off(chosen)], args.gpus, refit_runner)
 
     if 'stage2' in args.steps:
         print_table("stage 2 후보 (fold held-out macro-AUROC)", evaluate_stage2(root, chosen, log_dir, with_gate_off=True))

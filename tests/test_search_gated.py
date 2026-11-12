@@ -146,11 +146,11 @@ class PilotTests(unittest.TestCase):
             baseline_score(os.path.join(self.root, 'absent'))
 
 
-def stage2_selection(best, others=(0.85, 0.84)):
-    """한 설정의 stage 2 후보 표. 고른 후보의 macro-AUROC 이 `best` 다."""
-    scores = [best, *others]
+def stage2_selection(auroc=0.86, accuracy=0.75, macro_f1=0.72):
+    """한 설정의 stage 2 후보 표. 첫 행이 그 설정에서 고른 후보다."""
     return pd.DataFrame({'model': [f'Stacking[network](C={c:g})' for c in (1e-3, 1e-2, 1e-1)],
-                         'accuracy_mean': 0.75, 'macro_f1_mean': 0.72, 'macro_auroc_mean': scores, 'macro_auroc_sd': 0.03,
+                         'accuracy_mean': [accuracy, 0.9, 0.9], 'macro_f1_mean': [macro_f1, 0.9, 0.9],
+                         'macro_auroc_mean': [auroc, 0.85, 0.84], 'macro_auroc_sd': 0.03,
                          'selected': [True, False, False]})
 
 
@@ -195,11 +195,11 @@ class SelectSettingTests(unittest.TestCase):
             write_setting(tmp.name, name, [0.9 if name == 'aux1' else 0.8] * 5)
         self.stage1 = stage1_table(tmp.name)
 
-    def select(self, **best):
-        return select_setting(self.stage1, {name: stage2_selection(best.get(name, 0.86)) for name in SETTING_NAMES})
+    def select(self, **chosen):
+        return select_setting(self.stage1, {name: stage2_selection(**chosen.get(name, {})) for name in SETTING_NAMES})
 
-    def test_selects_the_setting_whose_stage2_is_highest_not_the_best_stage1_head(self):
-        table, chosen = self.select(**{'md0': 0.88})
+    def test_selects_by_the_stage2_metrics_not_by_the_best_stage1_head(self):
+        table, chosen = self.select(md0={'auroc': 0.88})
         self.assertEqual(chosen, 'md0')
         self.assertEqual(table['setting'].tolist(), SETTING_NAMES)
         self.assertEqual(table.loc[table['selected'], 'setting'].tolist(), ['md0'])
@@ -208,12 +208,21 @@ class SelectSettingTests(unittest.TestCase):
         self.assertAlmostEqual(row['stage2_macro_auroc_mean'], 0.88)
         self.assertAlmostEqual(table.set_index('setting').loc['aux1', 'macro_auroc_mean'], 0.9)
 
+    def test_the_three_metrics_count_equally(self):
+        # lr5e-5 는 macro-AUROC 만 1위이고, default 는 accuracy · macro-F1 이 1위에 macro-AUROC 이 2위다.
+        table, chosen = self.select(**{'lr5e-5': {'auroc': 0.8817, 'accuracy': 0.74, 'macro_f1': 0.70},
+                                       'default': {'auroc': 0.8812, 'accuracy': 0.76, 'macro_f1': 0.73}})
+        self.assertEqual(chosen, 'default')
+        ranks = table.set_index('setting')['stage2_mean_rank']
+        self.assertAlmostEqual(ranks['default'], (1 + 1 + 2) / 3)
+        self.assertLess(ranks['default'], ranks['lr5e-5'])
+
     def test_tie_goes_to_the_earlier_setting(self):
-        self.assertEqual(self.select(**{'aux1': 0.88, 'lr5e-5': 0.88})[1], 'lr5e-5')
+        self.assertEqual(self.select(aux1={'auroc': 0.88}, **{'lr5e-5': {'auroc': 0.88}})[1], 'lr5e-5')
 
     def test_refuses_when_a_setting_has_no_stage2_table(self):
         with self.assertRaises(RuntimeError):
-            select_setting(self.stage1, {name: stage2_selection(0.86) for name in SETTING_NAMES[:-1]})
+            select_setting(self.stage1, {name: stage2_selection() for name in SETTING_NAMES[:-1]})
 
 
 if __name__ == '__main__':
