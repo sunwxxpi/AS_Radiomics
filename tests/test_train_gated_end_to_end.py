@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+import nibabel as nib
+import numpy as np
 import pandas as pd
 import torch
 
@@ -83,6 +85,64 @@ class SplitStagesTests(unittest.TestCase):
         outputs = pd.read_csv(self.path(TEST_GATE_OUTPUTS_CSV_NAME))
         self.assertEqual(list(outputs.columns), ['case_id', *GATE_OUTPUT_VALUE_COLUMNS])
         self.assertEqual(outputs['case_id'].tolist(), predictions['case_id'].tolist())
+
+    def other_arm(self, root, relabel=None):
+        """test 행의 radiomics 와 영상을 바꾼 다른 팔 한 벌. 케이스 이름은 fixture 의 test 행과 같다."""
+        fixture = os.path.join(self.output_dir, 'fixture')
+        features = pd.read_csv(os.path.join(fixture, 'features.csv'))
+        features = features[features['data_source'] == 'val'].copy()
+        radiomics = [column for column in features.columns if column.startswith('original_')]
+        features[radiomics] = features[radiomics] + 1.0
+        if relabel:
+            features.loc[features['case_id'] == relabel, 'severity'] = 'severe'
+        features_path = os.path.join(root, 'features.csv')
+        features.to_csv(features_path, index=False)
+        images = os.path.join(root, 'dataset', 'imagesVal')
+        os.makedirs(images)
+        for name in os.listdir(os.path.join(fixture, 'imagesVal')):
+            volume = nib.load(os.path.join(fixture, 'imagesVal', name))
+            nib.save(nib.Nifti1Image(np.asanyarray(volume.dataobj)[::-1].copy(), volume.affine),
+                     os.path.join(images, name))
+        return features_path, os.path.join(root, 'dataset')
+
+    def test_test_stage_infers_another_arm_into_its_own_directory(self):
+        with tempfile.TemporaryDirectory() as root:
+            features_path, base_dir = self.other_arm(root)
+            target = os.path.join(root, 'out')
+            own = run_smoke(self.output_dir, '--stage', 'test')
+            self.assertEqual(own.returncode, 0, own.stdout[-2000:])
+            before = pd.read_csv(self.path(PREDICTIONS_CSV_NAME))
+
+            result = run_smoke(self.output_dir, '--stage', 'test', '--test-features', features_path,
+                               '--test-base-dir', base_dir, '--test-output-dir', target)
+            self.assertEqual(result.returncode, 0, result.stdout[-2000:])
+            other = pd.read_csv(os.path.join(target, PREDICTIONS_CSV_NAME))
+            self.assertEqual(other['case_id'].tolist(), before['case_id'].tolist())
+            self.assertEqual(other['actual_label'].tolist(), before['actual_label'].tolist())
+            probability = [column for column in other.columns if column.endswith('_probability')]
+            self.assertFalse(np.allclose(other[probability], before[probability]))
+            self.assertTrue(os.path.exists(os.path.join(target, TEST_GATE_OUTPUTS_CSV_NAME)))
+            self.assertTrue(os.path.exists(os.path.join(target, SUMMARY_CSV_NAME)))
+            pd.testing.assert_frame_equal(pd.read_csv(self.path(PREDICTIONS_CSV_NAME)), before)
+
+    def test_another_arm_with_a_different_label_stops(self):
+        with tempfile.TemporaryDirectory() as root:
+            features_path, base_dir = self.other_arm(root, relabel='val_normal_0')
+            target = os.path.join(root, 'out')
+            result = run_smoke(self.output_dir, '--stage', 'test', '--test-features', features_path,
+                               '--test-base-dir', base_dir, '--test-output-dir', target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('라벨', result.stdout)
+            self.assertFalse(os.path.exists(os.path.join(target, PREDICTIONS_CSV_NAME)))
+
+    def test_another_arm_needs_all_three_arguments_and_the_test_stage(self):
+        for arguments in (('--stage', 'test', '--test-features', 'x.csv'),
+                          ('--stage', 'refit', '--test-features', 'x.csv', '--test-base-dir', 'x',
+                           '--test-output-dir', 'x')):
+            with self.subTest(arguments=arguments):
+                result = run_smoke(self.output_dir, *arguments)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('--test-features', result.stderr)
 
     def test_test_stage_rejects_refit_weights_from_another_end_epoch(self):
         with tempfile.TemporaryDirectory() as other:

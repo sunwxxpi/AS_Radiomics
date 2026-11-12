@@ -3,6 +3,7 @@
 fold 5개로 조기 종료 epoch 을 정하고 그 중앙값으로 development 전체를 다시 학습한다.
 test 는 `--stage test` 만 그 refit 한 벌로 연다. 학습 단계에 묶이면 설정을 고르기 전에 후보마다 test 가 열린다.
 test 추론이 낸 CSV 두 개는 `run_branch.py` 가 내는 것과 이름·컬럼이 같아 통계 계층이 그대로 읽는다.
+`--test-features` 는 같은 refit 망과 스케일러를 다른 팔(GT 마스크 팔)의 test 행에 건다. 팔마다 망을 따로 학습하면 두 팔의 짝비교가 깨진다.
 `--smoke-test` 는 몇 케이스짜리 가짜 데이터와 작은 인코더로 한 바퀴 돌려 배선만 본다 — 성적에 뜻이 없다.
 """
 
@@ -40,6 +41,7 @@ GATE_DIAGNOSTICS_CSV_NAME = 'gate_diagnostics.csv'
 FOLD_METRICS_CSV_NAME = 'fold_metrics.csv'
 PREDICTIONS_CSV_NAME = 'test_cases_prediction_results.csv'
 SUMMARY_CSV_NAME = 'model_validation_summary.csv'
+TEST_SOURCE_CSV_NAME = 'test_source.csv'
 RECORDS_LOCK_NAME = 'records.lock'
 STAGES = ('folds', 'refit', 'test', 'all')
 
@@ -73,6 +75,10 @@ def parse_args():
                         help='coca: COCA 사전학습 그대로, dl: DL 팔이 학습한 그 fold 의 인코더')
     parser.add_argument('--smoke-test', action='store_true',
                         help='가짜 데이터와 작은 인코더로 배선만 확인한다. 성적에 뜻이 없다')
+    arm = parser.add_argument_group('다른 팔의 test', '--stage test 에서만 쓰고 셋을 같이 준다. 망과 스케일러는 --features 의 것 그대로다')
+    arm.add_argument('--test-features', default=None, help='test 행을 읽을 특징 CSV')
+    arm.add_argument('--test-base-dir', default=None, help='그 팔의 영상이 있는 데이터셋 디렉토리 (imagesVal 을 읽는다)')
+    arm.add_argument('--test-output-dir', default=None, help='그 팔의 test 출력을 쓸 디렉토리')
     sweep = parser.add_argument_group('stage 1 설정', 'development 5-fold 로만 견주는 축. 안 주면 기본값이다')
     sweep.add_argument('--seed', type=int, default=END_TO_END_RANDOM_SEED)
     sweep.add_argument('--learning-rate', type=float, default=None)
@@ -86,7 +92,12 @@ def parse_args():
     sweep.add_argument('--aux-weight', type=float, default=None, help='모달별 보조 헤드 손실의 가중 λ')
     sweep.add_argument('--epochs', type=int, default=None)
     sweep.add_argument('--patience', type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+
+    other_arm = (args.test_features, args.test_base_dir, args.test_output_dir)
+    if any(other_arm) and not (all(other_arm) and args.stage == 'test'):
+        parser.error('--test-features · --test-base-dir · --test-output-dir 은 --stage test 에서 셋을 같이 준다')
+    return args
 
 
 def config_overrides(args):
@@ -340,6 +351,18 @@ def gate_output_rows(fold_results):
     return pd.concat(frames, ignore_index=True).to_dict('records')
 
 
+def paired_test_rows(path, spec, test_df):
+    """다른 팔의 특징 CSV 에서 test 행을 `test_df` 의 순서로 읽는다. 케이스나 라벨이 다르면 두 팔을 짝지을 수 없다."""
+    other = load_features(path, spec)
+    other = other[other['data_source'] == 'val']
+    if sorted(other['case_id']) != sorted(test_df['case_id']):
+        raise RuntimeError(f"{path} 의 test 케이스가 다르다: 이 팔 {len(test_df)}건 · 그 팔 {len(other)}건")
+    other = other.set_index('case_id').loc[list(test_df['case_id'])].reset_index()
+    if other['severity'].tolist() != test_df['severity'].tolist():
+        raise RuntimeError(f"{path} 의 test 라벨이 다르다")
+    return other
+
+
 def save_test_predictions(output_dir, case_ids, y_true, y_proba, model_name=MODEL_NAME):
     frame = pd.DataFrame({
         'case_id': case_ids,
@@ -428,16 +451,27 @@ def run(args, output_dir):
         model_path = os.path.join(output_dir, REFIT_CHECKPOINT_NAME)
         check_refit_checkpoint(model_path, end_epoch)
         trainer.fit_refit_scaler(development_df)
+        test_dir = output_dir
+        if args.test_features:
+            test_df = paired_test_rows(args.test_features, spec, test_df)
+            test_dir = args.test_output_dir
+            os.makedirs(test_dir, exist_ok=True)
+            pd.DataFrame([{'features': os.path.abspath(args.test_features),
+                           'features_sha256': file_sha256(args.test_features),
+                           'base_dir': os.path.abspath(args.test_base_dir),
+                           'stage1_dir': os.path.abspath(output_dir)}]).to_csv(
+                os.path.join(test_dir, TEST_SOURCE_CSV_NAME), index=False)
+            print(f"  다른 팔의 test 행: {args.test_features} · 영상 {args.test_base_dir} · 출력 {test_dir}")
         print(f"\n--- test {len(test_df)}행 추론 (refit 종료 epoch {end_epoch}) ---")
-        case_ids, y_true, outputs = trainer.predict(test_df, model_path)
+        case_ids, y_true, outputs = trainer.predict(test_df, model_path, base_dir=args.test_base_dir)
         y_proba = outputs['proba']
-        save_test_predictions(output_dir, case_ids, y_true, y_proba)
+        save_test_predictions(test_dir, case_ids, y_true, y_proba)
         pd.DataFrame({'case_id': case_ids, **gate_output_columns(outputs)}).sort_values('case_id').to_csv(
-            os.path.join(output_dir, TEST_GATE_OUTPUTS_CSV_NAME), index=False)
+            os.path.join(test_dir, TEST_GATE_OUTPUTS_CSV_NAME), index=False)
 
         summary = pd.DataFrame({MODEL_NAME: summarize_predictions(y_true, y_proba)}).T
         summary.index.name = 'Model'
-        summary.to_csv(os.path.join(output_dir, SUMMARY_CSV_NAME))
+        summary.to_csv(os.path.join(test_dir, SUMMARY_CSV_NAME))
         print(summary.to_string())
 
     if os.path.exists(gate_path):

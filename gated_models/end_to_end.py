@@ -586,12 +586,12 @@ class EndToEndGatedTrainer:
         self.fit_scaler(data['X_radiomics'], REFIT_TAG)
         return data
 
-    def predict(self, features_df, checkpoint_path):
+    def predict(self, features_df, checkpoint_path, base_dir=None):
         """맞춰 둔 스케일러와 체크포인트로 `(case_ids, y_true, 출력)` 을 낸다. 행 순서는 넘긴 프레임 그대로다."""
         if self.fitted_on != REFIT_TAG:
             raise ValueError(f"스케일러가 {self.fitted_on} 것인데 refit 모델로 추론한다")
 
-        data = self.prepare_data(features_df, fit=False)
+        data = self.prepare_data(features_df, fit=False, base_dir=base_dir)
         loader = self._loader(data, np.arange(len(features_df)), self.test_transform, shuffle=False)
         model = self._build_model(data, REFIT_TAG, load_encoder=False)
         model.load_state_dict(torch.load(checkpoint_path, map_location=self.device)['model_state_dict'])
