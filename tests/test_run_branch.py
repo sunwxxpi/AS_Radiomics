@@ -105,10 +105,11 @@ class RunBranchTests(unittest.TestCase):
     def test_concat_fits_only_the_fixed_classifier(self):
         self.check_fits_only_the_fixed_classifier('concat')
 
-    def test_ensemble_weight_comes_from_the_fixed_radiomics_classifier(self):
+    def test_ensemble_averages_the_two_arms_equally(self):
         output_dir = self.check_fits_only_the_fixed_classifier('ensemble')
         weight = pd.read_csv(os.path.join(output_dir, 'ensemble_weight.csv'))
-        self.assertTrue(0.0 <= weight['radiomics_weight'].item() <= 1.0)
+        self.assertEqual(weight['radiomics_weight'].item(), 0.5)
+        self.assertEqual(weight['dl_weight'].item(), 0.5)
         self.assertTrue(os.path.exists(os.path.join(output_dir, 'ensemble', 'ensemble_results_fold_ensemble.csv')))
 
 

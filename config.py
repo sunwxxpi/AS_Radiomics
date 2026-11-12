@@ -45,8 +45,8 @@ class Config:
     GATED_STAGE2_INPUT = 'fused'
     GATED_STAGE2_FEATURE_SELECTION = 'lasso'
 
-    # Ensemble 이 radiomics 확률에 주는 가중치 (DL 은 1 에서 뺀 값). None 이면 development held-out 확률에서 고른다.
-    ENSEMBLE_RADIOMICS_WEIGHT = None
+    # Ensemble 이 radiomics 확률에 주는 가중치 (DL 은 1 에서 뺀 값). 두 팔의 단순 평균으로 못박는다. None 이면 development held-out 확률에서 고른다.
+    ENSEMBLE_RADIOMICS_WEIGHT = 0.5
     # 가중치 후보. 끝점을 포함하므로 0 과 1 도 후보다 — 한쪽 팔만 쓰는 것이 제일 나으면 그렇게 나와야 한다.
     ENSEMBLE_WEIGHT_GRID_STEPS = 21
 
