@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from gated_models.end_to_end import (DEVELOPMENT_GATE_OUTPUTS_CSV_NAME, DEVELOPMENT_PROBS_CSV_NAME,
                                      EndToEndGatedClassifier, build_stub_encoder)
-from gated_models.gate_values import (GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME, gate_components,
+from gated_models.gate_values import (GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME, association_rows,
+                                      class_rows, dimension_association_rows, gate_components, gate_shift,
                                       image_share, summary_rows)
 
 RADIOMICS_DIM, DL_DIM, FUSION_DIM, CLASSES = 6, 8, 5, 3
@@ -65,6 +66,57 @@ class ImageShareTests(unittest.TestCase):
         self.assertAlmostEqual(rows.loc[2, 'gate_sd_between_patients'], 0.0)
         self.assertAlmostEqual(rows.loc[1, 'image_share_mean'], 0.2)
         self.assertAlmostEqual(rows.loc[1, 'image_share_severe'], 0.3)
+
+
+class GateShiftTests(unittest.TestCase):
+    def setUp(self):
+        self.h_r, self.h_d = np.array([[0.5, -0.5], [1.0, 0.1]]), np.array([[-0.5, 0.5], [0.3, 0.2]])
+
+    def test_a_gate_at_half_shifts_nothing(self):
+        np.testing.assert_allclose(gate_shift(np.full((2, 2), 0.5), self.h_r, self.h_d), [0.0, 0.0], atol=1e-12)
+
+    def test_shift_is_the_share_minus_the_share_of_an_even_mix(self):
+        gate = np.array([[0.9, 0.9], [0.1, 0.1]])
+        shift = gate_shift(gate, self.h_r, self.h_d)
+        expected = image_share(gate, self.h_r, self.h_d) - image_share(np.full((2, 2), 0.5), self.h_r, self.h_d)
+        np.testing.assert_allclose(shift, expected)
+        self.assertGreater(shift[0], 0)
+        self.assertLess(shift[1], 0)
+
+
+class AssociationTests(unittest.TestCase):
+    def test_rank_correlation_skips_rows_without_the_target(self):
+        values = np.array([0.1, 0.2, 0.3, 0.4, 0.5])
+        rows = pd.DataFrame(association_rows(values, {'rising': np.array([1.0, 2.0, np.nan, 4.0, 5.0]),
+                                                      'falling': -values})).set_index('target')
+        self.assertEqual(rows.loc['rising', 'n'], 4)
+        self.assertAlmostEqual(rows.loc['rising', 'rho'], 1.0)
+        self.assertAlmostEqual(rows.loc['falling', 'rho'], -1.0)
+
+    def test_a_constant_value_has_no_correlation(self):
+        row = association_rows(np.full(5, 0.5), {'target': np.arange(5.0)})[0]
+        self.assertTrue(np.isnan(row['rho']))
+        self.assertEqual(row['n'], 5)
+
+    def test_dimensions_are_tested_within_each_fold(self):
+        random = np.random.RandomState(0)
+        target = np.concatenate([np.arange(30.0), np.arange(30.0)])
+        gate = random.uniform(0.3, 0.7, size=(60, 4))
+        gate[:30, 0] = np.linspace(0.2, 0.8, 30)
+        rows = pd.DataFrame(dimension_association_rows(gate, np.repeat([1, 2], 30), {'target': target})).set_index('fold')
+        self.assertEqual(list(rows.index), [1, 2])
+        self.assertAlmostEqual(rows.loc[1, 'max_abs_rho'], 1.0)
+        self.assertGreaterEqual(rows.loc[1, 'n_significant'], 1)
+        self.assertLess(rows.loc[2, 'max_abs_rho'], 1.0)
+        self.assertEqual(rows.loc[1, 'n_dimensions'], 4)
+
+    def test_class_rows_give_the_mean_and_spread_per_class(self):
+        labels = np.array(['normal', 'normal', 'severe', 'severe'])
+        rows = pd.DataFrame(class_rows(labels, {'image_share': np.array([0.2, 0.4, 0.6, 0.6])})).set_index('class')
+        self.assertEqual(list(rows.index), ['normal', 'nonsevere', 'severe'])
+        self.assertAlmostEqual(rows.loc['normal', 'image_share_mean'], 0.3)
+        self.assertAlmostEqual(rows.loc['severe', 'image_share_sd'], 0.0)
+        self.assertEqual(rows.loc['nonsevere', 'n'], 0)
 
 
 class ExtractGateValuesTests(unittest.TestCase):

@@ -4,6 +4,7 @@
 """
 
 import numpy as np
+from scipy.stats import spearmanr
 import torch
 
 from stats.metrics import CLASS_LABELS
@@ -30,6 +31,76 @@ def image_share(gate, radiomics_projection, dl_projection):
     image = (gate * np.abs(dl_projection)).sum(axis=1)
     radiomics = ((1 - gate) * np.abs(radiomics_projection)).sum(axis=1)
     return image / (image + radiomics)
+
+
+def gate_shift(gate, radiomics_projection, dl_projection):
+    """gate 가 환자의 영상 몫을 옮긴 양. 같은 두 투영을 0.5 씩 섞었을 때의 영상 몫을 뺀 값이라 투영 크기의 몫이 빠진다."""
+    even = image_share(np.full_like(gate, 0.5), radiomics_projection, dl_projection)
+    return image_share(gate, radiomics_projection, dl_projection) - even
+
+
+def _spearman(values, target):
+    """`(n, rho, p)`. `target` 이 NaN 인 행은 빼고, 한쪽이 상수면 상관이 정의되지 않아 NaN 이다."""
+    known = ~np.isnan(target)
+    values, target = values[known], target[known]
+    if len(values) < 3 or np.ptp(values) == 0 or np.ptp(target) == 0:
+        return int(known.sum()), float('nan'), float('nan')
+    rho, p_value = spearmanr(values, target)
+    return int(known.sum()), float(rho), float(p_value)
+
+
+def association_rows(values, targets):
+    """환자별 값과 대상마다의 Spearman 상관. `targets` 는 `{이름: 환자별 배열}` 이다."""
+    rows = []
+    for name, target in targets.items():
+        n, rho, p_value = _spearman(values, np.asarray(target, dtype=float))
+        rows.append({'target': name, 'n': n, 'rho': rho, 'p_value': p_value})
+    return rows
+
+
+def _benjamini_hochberg(p_values):
+    order = np.argsort(p_values)
+    scaled = p_values[order] * len(p_values) / np.arange(1, len(p_values) + 1)
+    adjusted = np.empty(len(p_values))
+    adjusted[order] = np.minimum(np.minimum.accumulate(scaled[::-1])[::-1], 1.0)
+    return adjusted
+
+
+def dimension_association_rows(gate, folds, targets, alpha=0.05):
+    """fold 안에서 차원마다 gate 값과 대상의 Spearman 상관을 내고 fold · 대상마다 요약한다.
+
+    `n_significant` 는 그 fold 의 차원들에 Benjamini–Hochberg 를 건 뒤 `alpha` 아래인 차원 수다. 값이 상수인 차원은 세지 않는다.
+    """
+    rows = []
+    for fold in sorted(set(folds.tolist())):
+        held_out = folds == fold
+        for name, target in targets.items():
+            target = np.asarray(target, dtype=float)[held_out]
+            results = [_spearman(gate[held_out, dimension], target) for dimension in range(gate.shape[1])]
+            rho = np.array([result[1] for result in results])
+            p_values = np.array([result[2] for result in results])
+            tested = ~np.isnan(rho)
+            row = {'fold': fold, 'target': name, 'n': results[0][0], 'n_dimensions': int(tested.sum()),
+                   'median_abs_rho': float('nan'), 'max_abs_rho': float('nan'), 'n_significant': 0}
+            if tested.any():
+                row.update({'median_abs_rho': float(np.median(np.abs(rho[tested]))),
+                            'max_abs_rho': float(np.abs(rho[tested]).max()),
+                            'n_significant': int((_benjamini_hochberg(p_values[tested]) < alpha).sum())})
+            rows.append(row)
+    return rows
+
+
+def class_rows(labels, values_by_name):
+    """클래스마다 환자별 값들의 평균과 SD. `values_by_name` 은 `{이름: 환자별 배열}` 이다."""
+    rows = []
+    for label in CLASS_LABELS:
+        of_class = labels == label
+        row = {'class': label, 'n': int(of_class.sum())}
+        for name, values in values_by_name.items():
+            row[f'{name}_mean'] = values[of_class].mean() if of_class.any() else float('nan')
+            row[f'{name}_sd'] = values[of_class].std() if of_class.any() else float('nan')
+        rows.append(row)
+    return rows
 
 
 def summary_rows(folds, labels, gate, share):
