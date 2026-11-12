@@ -1,10 +1,11 @@
 """Gated fusion-MLP 의 stage 1 설정 7개를 development 5-fold 로 재고, 고른 설정과 그 gate-off 대조를 refit 하고 stage 2 를 고른다.
 
-설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, stage 1 헤드의 fold held-out macro-AUROC 평균으로 고른다. 동률이면 앞선 후보다.
+설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, 그 설정 위에서 고른 stage 2 의 fold held-out macro-AUROC 평균으로 고른다. 동률이면 앞선 후보다.
+제안 모델의 출력은 stage 2 라, stage 1 헤드 성적으로 고르면 제안 모델이 가장 좋은 설정을 놓친다.
 gate-off 는 같은 설정에서 gate 만 0.5 로 고정한 실행이고 `<설정>_gateoff` 자리에 놓인다. 고르는 대상이 아니다.
 `pilot` 단계는 기본값과 그 gate-off 만 돌려 G1 을 판정하고, 못 넘으면 뒤 단계로 가지 않는다.
 fold 하나가 job 하나이고 `--gpus` 의 GPU 마다 job 을 하나씩 꺼낸다. 기록과 가중치가 다 있는 fold 는 다시 부를 때 건너뛴다.
-stage 2 는 `evaluate_gated_stacking.py` 가 고른 설정과 그 gate-off 의 held-out 출력 위에서 고른다.
+stage 2 는 `evaluate_gated_stacking.py` 가 설정마다 held-out 출력 위에서 고르고, 고른 설정에서는 gate-off 도 같은 절차로 맞춘다.
 test 는 열지 않는다. test 추론은 `train_gated_end_to_end.py --stage test` 가 따로 한다.
 """
 
@@ -30,7 +31,7 @@ from DL_Classification.dl_cls_rules import refit_end_epoch
 from train_gated_end_to_end import (FOLD_METRICS_CSV_NAME, GATE_DIAGNOSTICS_CSV_NAME, check_refit_checkpoint,
                                     complete_fold_records)
 from trainer.branches import default_features_path
-from trainer.development_cv import paired_delta_rows, select_classifier, summarize
+from trainer.development_cv import summarize
 from utils.logger import close_logging, setup_logging
 
 # 첫 설정이 기본값이고 동률이면 앞선 설정을 고르므로, 이 순서가 선택 규칙의 일부다.
@@ -225,8 +226,8 @@ def judge_pilot(comparison, baseline):
     return bool(mean['gated'] > mean['gate_off'] and mean['gated'] > baseline)
 
 
-def select_setting(root):
-    """설정마다 fold 기록을 확인하고 stage 1 헤드의 5-fold 평균 macro-AUROC 로 고른다. `(표, 고른 설정)` 을 돌려준다."""
+def stage1_table(root):
+    """설정마다 fold 기록을 확인하고 stage 1 헤드의 5-fold 지표와 refit 종료 epoch 을 표로 낸다."""
     names = [name for name, _ in SETTINGS]
     rows, epochs, records = [], {}, {}
     for name in names:
@@ -235,14 +236,31 @@ def select_setting(root):
         epochs[name] = [int(epoch) for epoch in records[name].sort_values('fold')['best_epoch']]
     check_same_inputs(records)
 
-    chosen = select_classifier(rows, names)
-    deltas = pd.DataFrame(paired_delta_rows(rows))[['model', 'macro_auroc_delta_mean', 'folds_ahead_of_best']]
-    table = summarize(rows).merge(deltas, on='model').set_index('model').loc[names].reset_index()
+    table = summarize(rows).set_index('model').loc[names].reset_index()
     settings = pd.DataFrame([{key: expected_settings(name)[key] for key in CLI_FLAGS} for name in names])
     table = pd.concat([table[['model']].rename(columns={'model': 'setting'}), settings,
                        table.drop(columns=['model'])], axis=1)
     table['best_epochs'] = [' / '.join(map(str, epochs[name])) for name in names]
     table['refit_end_epoch'] = [refit_end_epoch(epochs[name]) for name in names]
+    return table
+
+
+def select_setting(stage1, stage2_of_setting):
+    """설정마다 고른 stage 2 후보의 5-fold 평균 macro-AUROC 이 가장 높은 설정을 고른다. `(표, 고른 설정)` 을 돌려준다.
+
+    `stage2_of_setting` 은 설정마다 `evaluate_gated_stacking.py` 가 남긴 stage 2 선택 표다.
+    """
+    absent = [name for name in stage1['setting'] if name not in stage2_of_setting]
+    if absent:
+        raise RuntimeError(f"stage 2 를 재지 않은 설정이 있다: {absent}")
+
+    chosen_rows = [stage2_of_setting[name].loc[stage2_of_setting[name]['selected']].iloc[0] for name in stage1['setting']]
+    table = stage1.copy()
+    table['stage2_model'] = [row['model'] for row in chosen_rows]
+    for metric in ('accuracy_mean', 'macro_f1_mean', 'macro_auroc_mean', 'macro_auroc_sd'):
+        table[f'stage2_{metric}'] = [row[metric] for row in chosen_rows]
+    # idxmax 는 최댓값이 여럿이면 앞선 행을 준다.
+    chosen = table.loc[table['stage2_macro_auroc_mean'].idxmax(), 'setting']
     table['selected'] = table['setting'] == chosen
     return table, chosen
 
@@ -269,17 +287,28 @@ def refit(root, run, gpu, log_dir):
     return end_epoch
 
 
-def evaluate_stage2(root, chosen, log_dir):
-    """고른 설정과 그 gate-off 위에서 stage 2 후보를 재고 그 선택 표를 돌려준다."""
-    output_dir = os.path.join(root, STAGE2_DIR_NAME)
-    log("start stage 2 선택")
-    code = run_command([sys.executable, script('evaluate_gated_stacking.py'),
-                        '--stage1-dir', os.path.join(root, chosen), '--gate-off-dir', os.path.join(root, gate_off(chosen)),
-                        '--output-dir', output_dir], None, os.path.join(log_dir, 'stage2.log'))
-    log(f"end stage 2 선택 exit {code}")
+def evaluate_stage2(root, setting, log_dir, with_gate_off=False):
+    """한 설정 위에서 stage 2 후보를 재고 그 선택 표를 돌려준다.
+
+    설정을 고르기 전에는 설정마다 `<설정>/stage2` 에 gated 만 잰다. 고른 설정은 `with_gate_off` 로 gate-off 까지 맞춰 `stage2` 에 낸다.
+    """
+    command = [sys.executable, script('evaluate_gated_stacking.py'), '--stage1-dir', os.path.join(root, setting)]
+    if with_gate_off:
+        output_dir, log_name = os.path.join(root, STAGE2_DIR_NAME), 'stage2.log'
+        command += ['--gate-off-dir', os.path.join(root, gate_off(setting))]
+    else:
+        output_dir, log_name = os.path.join(root, setting, STAGE2_DIR_NAME), f'stage2_{setting}.log'
+    code = run_command([*command, '--output-dir', output_dir], None, os.path.join(log_dir, log_name))
     if code != 0:
-        raise RuntimeError(f"stage 2 선택이 실패했다 — {log_dir}/stage2.log")
+        raise RuntimeError(f"stage 2 선택이 실패했다 — {log_dir}/{log_name}")
     return pd.read_csv(os.path.join(output_dir, STAGE2_SELECTION_CSV_NAME))
+
+
+def proposed_selection_row(stage2_of_setting, chosen):
+    """제안 모델의 선택 결과. 후보는 설정 × stage 2 후보 전부다."""
+    candidates = pd.concat([table.assign(model=f'{name} · ' + table['model'], selected=table['selected'] & (name == chosen))
+                            for name, table in stage2_of_setting.items()], ignore_index=True)
+    return selection_row('Proposed (stage 2)', candidates)
 
 
 def print_table(title, table):
@@ -314,11 +343,14 @@ def run(args, root, log_dir):
 
     if not set(args.steps) & {'select', 'gateoff', 'refit', 'stage2'}:
         return
-    stage1, chosen = select_setting(root)
+    log("설정마다 stage 2 를 잰다")
+    stage2_of_setting = {name: evaluate_stage2(root, name, log_dir) for name, _ in SETTINGS}
+    stage1, chosen = select_setting(stage1_table(root), stage2_of_setting)
     stage1.to_csv(os.path.join(root, STAGE1_SELECTION_CSV_NAME), index=False)
-    print_table("stage 1 설정 (fold held-out macro-AUROC)", stage1)
+    print_table("stage 1 설정 (fold held-out 지표, 그 위에서 고른 stage 2)", stage1)
     log(f"고른 stage 1 설정: {chosen}")
-    selections = [selection_row('Gated fusion-MLP (stage 1)', stage1.rename(columns={'setting': 'model'}))]
+    selections = [selection_row('Gated fusion-MLP (stage 1)', stage1.rename(columns={'setting': 'model'})),
+                  proposed_selection_row(stage2_of_setting, chosen)]
 
     if 'gateoff' in args.steps:
         jobs = pending_jobs(root, [gate_off(chosen)])
@@ -333,9 +365,7 @@ def run(args, root, log_dir):
             log(f"{name} 의 refit 종료 epoch: {refit(root, name, args.gpus[0], log_dir)}")
 
     if 'stage2' in args.steps:
-        stage2 = evaluate_stage2(root, chosen, log_dir)
-        print_table("stage 2 후보 (fold held-out macro-AUROC)", stage2)
-        selections.append(selection_row('Proposed (stage 2)', stage2))
+        print_table("stage 2 후보 (fold held-out macro-AUROC)", evaluate_stage2(root, chosen, log_dir, with_gate_off=True))
 
     selection = pd.DataFrame(selections)
     selection.to_csv(os.path.join(root, SELECTION_CSV_NAME), index=False)

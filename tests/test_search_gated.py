@@ -12,7 +12,7 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gated_models.end_to_end import FOLD_EPOCHS_CSV_NAME, MODEL_NAME
 from search_gated import (PILOT_SETTING, SETTINGS, baseline_score, expected_settings, gate_comparison, gate_off,
-                          judge_pilot, pending_jobs, run_args, run_jobs, select_setting, setting_of)
+                          judge_pilot, pending_jobs, run_args, run_jobs, select_setting, setting_of, stage1_table)
 from train_gated_end_to_end import FOLD_METRICS_CSV_NAME
 
 FOLDS = (1, 2, 3, 4, 5)
@@ -146,43 +146,74 @@ class PilotTests(unittest.TestCase):
             baseline_score(os.path.join(self.root, 'absent'))
 
 
-class SelectSettingTests(unittest.TestCase):
+def stage2_selection(best, others=(0.85, 0.84)):
+    """한 설정의 stage 2 후보 표. 고른 후보의 macro-AUROC 이 `best` 다."""
+    scores = [best, *others]
+    return pd.DataFrame({'model': [f'Stacking[network](C={c:g})' for c in (1e-3, 1e-2, 1e-1)],
+                         'accuracy_mean': 0.75, 'macro_f1_mean': 0.72, 'macro_auroc_mean': scores, 'macro_auroc_sd': 0.03,
+                         'selected': [True, False, False]})
+
+
+class Stage1TableTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = tmp.name
 
-    def write_all(self, best='aux1', tie=None, **overrides):
+    def write_all(self, **overrides):
         for name in SETTING_NAMES:
-            score = 0.9 if name in (best, tie) else 0.8
-            write_setting(self.root, name, [score] * 5, **overrides.get(name, {}))
+            write_setting(self.root, name, [0.8] * 5, **overrides.get(name, {}))
 
-    def test_selects_the_highest_mean(self):
+    def test_lists_every_setting_with_its_refit_end_epoch(self):
         self.write_all()
-        table, chosen = select_setting(self.root)
-        self.assertEqual(chosen, 'aux1')
+        table = stage1_table(self.root)
         self.assertEqual(table['setting'].tolist(), SETTING_NAMES)
-        self.assertEqual(int(table['selected'].sum()), 1)
-        self.assertEqual(table.loc[table['selected'], 'refit_end_epoch'].item(), 13)
-
-    def test_tie_goes_to_the_earlier_setting(self):
-        self.write_all(best='aux1', tie='lr5e-5')
-        self.assertEqual(select_setting(self.root)[1], 'lr5e-5')
+        self.assertEqual(set(table['refit_end_epoch']), {13})
 
     def test_refuses_a_setting_recorded_with_other_values(self):
         self.write_all(**{'md0.4': {'overrides': {'modality_dropout': 0.2}}})
         with self.assertRaises(RuntimeError):
-            select_setting(self.root)
+            stage1_table(self.root)
 
     def test_refuses_settings_trained_on_different_features(self):
         self.write_all(**{'md0': {'features_sha': 'c' * 64}})
         with self.assertRaises(RuntimeError):
-            select_setting(self.root)
+            stage1_table(self.root)
 
     def test_refuses_a_setting_with_missing_folds(self):
         self.write_all(**{'lr2e-4': {'folds': (1, 2, 3, 4)}})
         with self.assertRaises(RuntimeError):
-            select_setting(self.root)
+            stage1_table(self.root)
+
+
+class SelectSettingTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # stage 1 헤드는 aux1 이 가장 높다. 고르는 기준은 그 위의 stage 2 다.
+        for name in SETTING_NAMES:
+            write_setting(tmp.name, name, [0.9 if name == 'aux1' else 0.8] * 5)
+        self.stage1 = stage1_table(tmp.name)
+
+    def select(self, **best):
+        return select_setting(self.stage1, {name: stage2_selection(best.get(name, 0.86)) for name in SETTING_NAMES})
+
+    def test_selects_the_setting_whose_stage2_is_highest_not_the_best_stage1_head(self):
+        table, chosen = self.select(**{'md0': 0.88})
+        self.assertEqual(chosen, 'md0')
+        self.assertEqual(table['setting'].tolist(), SETTING_NAMES)
+        self.assertEqual(table.loc[table['selected'], 'setting'].tolist(), ['md0'])
+        row = table.set_index('setting').loc['md0']
+        self.assertEqual(row['stage2_model'], 'Stacking[network](C=0.001)')
+        self.assertAlmostEqual(row['stage2_macro_auroc_mean'], 0.88)
+        self.assertAlmostEqual(table.set_index('setting').loc['aux1', 'macro_auroc_mean'], 0.9)
+
+    def test_tie_goes_to_the_earlier_setting(self):
+        self.assertEqual(self.select(**{'aux1': 0.88, 'lr5e-5': 0.88})[1], 'lr5e-5')
+
+    def test_refuses_when_a_setting_has_no_stage2_table(self):
+        with self.assertRaises(RuntimeError):
+            select_setting(self.stage1, {name: stage2_selection(0.86) for name in SETTING_NAMES[:-1]})
 
 
 if __name__ == '__main__':
