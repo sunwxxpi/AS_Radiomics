@@ -3,6 +3,7 @@
 설정은 기본값 하나에 축을 하나씩만 바꾼 것이고, 그 설정 위에서 고른 stage 2 의 세 지표(accuracy · macro-F1 · macro-AUROC)의 평균 순위로 고른다.
 동률이면 앞선 후보다. 제안 모델의 출력은 stage 2 라, stage 1 헤드 성적으로 고르면 제안 모델이 가장 좋은 설정을 놓친다.
 gate-off 는 같은 설정에서 gate 만 0.5 로 고정한 실행이고 `<설정>_gateoff` 자리에 놓인다. 고르는 대상이 아니다.
+`gatefrozen` 단계는 고른 설정에서 gate 층만 초기값에 얼린 대조를 `<설정>_gatefrozen` 에 fold 5개와 refit 으로 돌려 G3 을 판정하고, 그 stage 2 를 gate-off 와 같은 절차로 `stage2_gatefrozen` 에 낸다.
 `pilot` 단계는 기본값과 그 gate-off 만 돌려 G1 을 판정하고, 못 넘으면 뒤 단계로 가지 않는다.
 fold 하나가 job 하나이고 `--gpus` 의 GPU 마다 job 을 하나씩 꺼낸다. 기록과 가중치가 다 있는 fold 는 다시 부를 때 건너뛴다.
 stage 2 는 `evaluate_gated_stacking.py` 가 설정마다 held-out 출력 위에서 고르고, 고른 설정에서는 gate-off 도 같은 절차로 맞춘다.
@@ -47,13 +48,15 @@ SETTINGS = (
 CLI_FLAGS = {'learning_rate': '--learning-rate', 'modality_dropout': '--modality-dropout',
              'aux_weight': '--aux-weight'}
 PILOT_SETTING = SETTINGS[0][0]
-GATE_OFF_SUFFIX = '_gateoff'
+# 대조 이름 → (실행 이름에 붙는 접미사, 그 실행의 gate)
+CONTROLS = {'gate_off': ('_gateoff', 'fixed'), 'gate_frozen': ('_gatefrozen', 'frozen')}
 FOLDS = tuple(range(1, Config.DL_NUM_FOLDS + 1))
-STEPS = ('pilot', 'folds', 'select', 'gateoff', 'refit', 'stage2')
+STEPS = ('pilot', 'folds', 'select', 'gateoff', 'refit', 'stage2', 'gatefrozen')
 
 PILOT_CSV_NAME = 'pilot.csv'
 STAGE1_SELECTION_CSV_NAME = 'stage1_selection.csv'
 GATE_ABLATION_CSV_NAME = 'gate_ablation.csv'
+GATE_FROZEN_CSV_NAME = 'gate_frozen.csv'
 SELECTION_CSV_NAME = 'selection.csv'
 STAGE2_DIR_NAME = 'stage2'
 SELECTION_METRICS = ('accuracy', 'macro_f1', 'macro_auroc')
@@ -74,17 +77,29 @@ def parse_args():
 
 def gate_off(setting):
     """그 설정의 gate-off 대조가 놓이는 실행 이름."""
-    return setting + GATE_OFF_SUFFIX
+    return setting + CONTROLS['gate_off'][0]
+
+
+def gate_frozen(setting):
+    """그 설정에서 gate 층을 초기값에 얼린 대조가 놓이는 실행 이름."""
+    return setting + CONTROLS['gate_frozen'][0]
+
+
+def control_of(run):
+    """그 실행이 대조면 대조 이름, 아니면 None."""
+    return next((control for control, (suffix, _) in CONTROLS.items() if run.endswith(suffix)), None)
 
 
 def setting_of(run):
-    return run[:-len(GATE_OFF_SUFFIX)] if run.endswith(GATE_OFF_SUFFIX) else run
+    control = control_of(run)
+    return run[:-len(CONTROLS[control][0])] if control else run
 
 
 def setting_overrides(run):
     overrides = dict(dict(SETTINGS)[setting_of(run)])
-    if run.endswith(GATE_OFF_SUFFIX):
-        overrides['gate'] = 'fixed'
+    control = control_of(run)
+    if control:
+        overrides['gate'] = CONTROLS[control][1]
     return overrides
 
 
@@ -194,18 +209,19 @@ def check_same_inputs(records_of_run):
         raise RuntimeError(f"실행마다 특징 CSV 나 fold 배정이 다르다: {sorted(inputs)}")
 
 
-def gate_comparison(root, setting):
-    """한 설정과 그 gate-off 의 fold 별 macro-AUROC 을 짝지은 표. 마지막 행이 fold 평균이다."""
+def gate_comparison(root, setting, control='gate_off'):
+    """한 설정과 그 대조의 fold 별 macro-AUROC 을 짝지은 표. 대조의 열 이름이 `control` 이고 마지막 행이 fold 평균이다."""
+    control_run = setting + CONTROLS[control][0]
     rows, records = {}, {}
-    for run in (setting, gate_off(setting)):
+    for run in (setting, control_run):
         rows[run], records[run] = fold_scores(root, run)
     check_same_inputs(records)
 
     def by_fold(run):
         return pd.DataFrame(rows[run]).set_index('fold')['macro_auroc']
 
-    table = pd.DataFrame({'gated': by_fold(setting), 'gate_off': by_fold(gate_off(setting))}).loc[list(FOLDS)]
-    table['delta'] = table['gated'] - table['gate_off']
+    table = pd.DataFrame({'gated': by_fold(setting), control: by_fold(control_run)}).loc[list(FOLDS)]
+    table['delta'] = table['gated'] - table[control]
     table.loc['mean'] = table.mean()
     return table.rename_axis('fold').reset_index()
 
@@ -225,6 +241,12 @@ def judge_pilot(comparison, baseline):
     """G1 — 새 구조 기본값의 fold 평균 macro-AUROC 이 gate-off 와 처음 구조 기본값을 둘 다 넘는가. 동률은 미달이다."""
     mean = comparison.set_index('fold').loc['mean']
     return bool(mean['gated'] > mean['gate_off'] and mean['gated'] > baseline)
+
+
+def judge_gate_learning(comparison):
+    """G3 — 학습한 gate 의 fold 평균 macro-AUROC 이 초기값에 얼린 gate 를 넘는가. 동률은 미달이다."""
+    mean = comparison.set_index('fold').loc['mean']
+    return bool(mean['gated'] > mean['gate_frozen'])
 
 
 def stage1_table(root):
@@ -291,15 +313,18 @@ def refit(root, run, gpu, log_dir):
     return end_epoch
 
 
-def evaluate_stage2(root, setting, log_dir, with_gate_off=False):
+def evaluate_stage2(root, setting, log_dir, control=None):
     """한 설정 위에서 stage 2 후보를 재고 그 선택 표를 돌려준다.
 
-    설정을 고르기 전에는 설정마다 `<설정>/stage2` 에 gated 만 잰다. 고른 설정은 `with_gate_off` 로 gate-off 까지 맞춰 `stage2` 에 낸다.
+    설정을 고르기 전에는 설정마다 `<설정>/stage2` 에 gated 만 잰다.
+    고른 설정은 `control` 의 대조까지 같은 절차로 맞춰 gate-off 는 `stage2`, 얼린 gate 는 `stage2_gatefrozen` 에 낸다.
+    `evaluate_gated_stacking.py` 는 대조를 종류와 무관하게 `gate_off` 자리에 적으므로, 얼린 gate 의 표에서도 대조 열 이름은 `gate_off` 다.
     """
     command = [sys.executable, script('evaluate_gated_stacking.py'), '--stage1-dir', os.path.join(root, setting)]
-    if with_gate_off:
-        output_dir, log_name = os.path.join(root, STAGE2_DIR_NAME), 'stage2.log'
-        command += ['--gate-off-dir', os.path.join(root, gate_off(setting))]
+    if control:
+        name = STAGE2_DIR_NAME if control == 'gate_off' else STAGE2_DIR_NAME + CONTROLS[control][0]
+        output_dir, log_name = os.path.join(root, name), f'{name}.log'
+        command += ['--gate-off-dir', os.path.join(root, setting + CONTROLS[control][0])]
     else:
         output_dir, log_name = os.path.join(root, setting, STAGE2_DIR_NAME), f'stage2_{setting}.log'
     code = run_command([*command, '--output-dir', output_dir], None, os.path.join(log_dir, log_name))
@@ -345,7 +370,7 @@ def run(args, root, log_dir):
         log(f"남은 fold job {len(jobs)}개")
         run_jobs(jobs, args.gpus, runner)
 
-    if not set(args.steps) & {'select', 'gateoff', 'refit', 'stage2'}:
+    if not set(args.steps) & {'select', 'gateoff', 'refit', 'stage2', 'gatefrozen'}:
         return
     log("설정마다 stage 2 를 잰다")
     stage2_of_setting = {name: evaluate_stage2(root, name, log_dir) for name, _ in SETTINGS}
@@ -364,18 +389,31 @@ def run(args, root, log_dir):
         ablation.to_csv(os.path.join(root, GATE_ABLATION_CSV_NAME), index=False)
         print_table(f"{chosen} 대 gate-off (fold held-out macro-AUROC)", ablation)
 
+    def refit_runner(name, gpu):
+        try:
+            log(f"{name} 의 refit 종료 epoch: {refit(root, name, gpu, log_dir)}")
+        except RuntimeError as error:
+            log(str(error))
+            return 1
+        return 0
+
     if 'refit' in args.steps:
-        def refit_runner(name, gpu):
-            try:
-                log(f"{name} 의 refit 종료 epoch: {refit(root, name, gpu, log_dir)}")
-            except RuntimeError as error:
-                log(str(error))
-                return 1
-            return 0
         run_jobs([chosen, gate_off(chosen)], args.gpus, refit_runner)
 
     if 'stage2' in args.steps:
-        print_table("stage 2 후보 (fold held-out macro-AUROC)", evaluate_stage2(root, chosen, log_dir, with_gate_off=True))
+        print_table("stage 2 후보 (fold held-out macro-AUROC)", evaluate_stage2(root, chosen, log_dir, control='gate_off'))
+
+    if 'gatefrozen' in args.steps:
+        jobs = pending_jobs(root, [gate_frozen(chosen)])
+        log(f"얼린 gate: 남은 fold job {len(jobs)}개")
+        run_jobs(jobs, args.gpus, runner)
+        frozen = gate_comparison(root, chosen, 'gate_frozen')
+        frozen.to_csv(os.path.join(root, GATE_FROZEN_CSV_NAME), index=False)
+        print_table(f"{chosen} 대 얼린 gate (fold held-out macro-AUROC)", frozen)
+        log(f"G3 {'통과' if judge_gate_learning(frozen) else '미달'}")
+        run_jobs([gate_frozen(chosen)], args.gpus, refit_runner)
+        print_table("얼린 gate 를 대조로 둔 stage 2 후보 (fold held-out macro-AUROC)",
+                    evaluate_stage2(root, chosen, log_dir, control='gate_frozen'))
 
     selection = pd.DataFrame(selections)
     selection.to_csv(os.path.join(root, SELECTION_CSV_NAME), index=False)

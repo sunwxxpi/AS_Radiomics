@@ -80,7 +80,7 @@ def parse_args():
     sweep.add_argument('--weight-decay', type=float, default=None)
     sweep.add_argument('--dropout', type=float, default=None)
     sweep.add_argument('--gate', default=None, choices=list(GATES),
-                       help='learned: 학습하는 gate, fixed: gate 를 0.5 로 고정한 대조')
+                       help='learned: 학습하는 gate, fixed: gate 를 0.5 로 고정한 대조, frozen: gate 층을 초기값에 얼린 대조')
     sweep.add_argument('--modality-dropout', type=float, default=None,
                        help='학습 샘플마다 한 모달의 입력을 지울 확률')
     sweep.add_argument('--aux-weight', type=float, default=None, help='모달별 보조 헤드 손실의 가중 λ')

@@ -3,7 +3,7 @@
 import torch
 import torch.nn as nn
 
-GATES = ('learned', 'fixed')
+GATES = ('learned', 'fixed', 'frozen')
 FIXED_GATE_VALUE = 0.5
 
 
@@ -11,7 +11,8 @@ class ModalGateFusion(nn.Module):
     """`z ⊙ h_d + (1 − z) ⊙ h_r` 로 섞어 MLP 헤드에 넘긴다. `z` 는 차원마다 영상 표현이 차지하는 몫이다.
 
     `h_r = tanh(W_r·x_r)`, `h_d = tanh(W_d·x_d)`, `z = σ(W_z·[x_r; x_d])` 이고, 두 투영 위에 모달별 보조 헤드가 하나씩 붙는다.
-    `gate='fixed'` 는 `z` 를 0.5 로 고정한 대조다. gate 층을 그대로 만들어 두므로 나머지 층의 초기값이 `learned` 와 같다.
+    `gate='fixed'` 는 `z` 를 0.5 로 고정한 대조이고, `gate='frozen'` 은 gate 층을 초기값에 얼려 `z` 가 입력을 따라 달라지되 학습되지 않는 대조다.
+    두 대조 모두 gate 층을 그대로 만들어 두므로 나머지 층의 초기값이 `learned` 와 같다.
     """
 
     def __init__(self, radiomics_dim, dl_dim, num_classes, fusion_dim=128, hidden_dims=(256, 128), dropout=0.3,
@@ -42,7 +43,7 @@ class ModalGateFusion(nn.Module):
             if isinstance(module, nn.Linear):
                 nn.init.xavier_uniform_(module.weight)
                 nn.init.zeros_(module.bias)
-        if gate == 'fixed':
+        if gate != 'learned':
             self.gate_layer.requires_grad_(False)
 
     def forward(self, radiomics, dl, keep_radiomics=None, keep_dl=None):

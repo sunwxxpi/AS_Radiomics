@@ -59,6 +59,15 @@ class ModalGateFusionTests(unittest.TestCase):
             torch.testing.assert_close(fixed.state_dict()[name], value, atol=0, rtol=0)
         self.assertFalse(any(parameter.requires_grad for parameter in fixed.gate_layer.parameters()))
 
+    def test_frozen_gate_stays_at_the_learned_gates_initial_value(self):
+        learned, frozen = build_fusion('learned'), build_fusion('frozen')
+        z = frozen(self.radiomics, self.dl)['gate']
+        torch.testing.assert_close(z, learned(self.radiomics, self.dl)['gate'], atol=0, rtol=0)
+        self.assertGreater(z.std(dim=0).min().item(), 0)
+        for name, value in learned.state_dict().items():
+            torch.testing.assert_close(frozen.state_dict()[name], value, atol=0, rtol=0)
+        self.assertFalse(any(parameter.requires_grad for parameter in frozen.gate_layer.parameters()))
+
     def test_a_dropped_modality_enters_as_zero(self):
         fusion = build_fusion()
         keep = torch.tensor([True, False, True, False])
@@ -121,6 +130,20 @@ class TrainingLossTests(unittest.TestCase):
         self.assertFalse(torch.allclose(blanked, first))
         zeroed = model.parts(self.images, torch.zeros_like(self.radiomics))['logits']
         torch.testing.assert_close(blanked, zeroed)
+
+
+class FrozenGateTrainingTests(unittest.TestCase):
+    def test_an_optimizer_step_leaves_the_frozen_gate_layer_untouched(self):
+        model = build_classifier(gate='frozen', aux_weight=0.5).train()
+        initial = fusion_weights(model)
+        images, radiomics, labels = batch()
+        optimizer = torch.optim.AdamW(model.head_parameters(), lr=0.1, weight_decay=0.1)
+        _, _, objective = model.training_loss(images, radiomics, labels, nn.CrossEntropyLoss())
+        objective.backward()
+        optimizer.step()
+        changes = fusion_weight_changes(model, initial)
+        self.assertEqual((changes['gate_radiomics_change'], changes['gate_dl_change']), (0.0, 0.0))
+        self.assertGreater(changes['radiomics_projection_change'], 0)
 
 
 class StagedBackbone(nn.Module):

@@ -11,8 +11,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gated_models.end_to_end import FOLD_EPOCHS_CSV_NAME, MODEL_NAME
-from search_gated import (PILOT_SETTING, SETTINGS, baseline_score, expected_settings, gate_comparison, gate_off,
-                          judge_pilot, pending_jobs, run_args, run_jobs, select_setting, setting_of, stage1_table)
+from search_gated import (PILOT_SETTING, SETTINGS, baseline_score, expected_settings, gate_comparison, gate_frozen,
+                          gate_off, judge_gate_learning, judge_pilot, pending_jobs, run_args, run_jobs, select_setting,
+                          setting_of, stage1_table)
 from train_gated_end_to_end import FOLD_METRICS_CSV_NAME
 
 FOLDS = (1, 2, 3, 4, 5)
@@ -65,6 +66,14 @@ class SettingsTests(unittest.TestCase):
         gated, fixed = expected_settings('aux1'), expected_settings(gate_off('aux1'))
         self.assertEqual({key for key in gated if gated[key] != fixed[key]}, {'gate'})
         self.assertEqual(fixed['gate'], 'fixed')
+
+    def test_frozen_gate_differs_from_its_setting_only_in_the_gate(self):
+        self.assertEqual(gate_frozen('aux1'), 'aux1_gatefrozen')
+        self.assertEqual(setting_of(gate_frozen('aux1')), 'aux1')
+        self.assertEqual(run_args(gate_frozen('aux1')), ['--aux-weight', '1', '--gate', 'frozen'])
+        gated, frozen = expected_settings('aux1'), expected_settings(gate_frozen('aux1'))
+        self.assertEqual({key for key in gated if gated[key] != frozen[key]}, {'gate'})
+        self.assertEqual(frozen['gate'], 'frozen')
 
 
 class PendingJobsTests(unittest.TestCase):
@@ -138,6 +147,28 @@ class PilotTests(unittest.TestCase):
     def test_refuses_a_gate_off_run_recorded_with_a_learned_gate(self):
         with self.assertRaises(RuntimeError):
             self.compare([0.86] * 5, [0.85] * 5, overrides={'gate': 'learned'})
+
+    def compare_frozen(self, gated, frozen, **overrides):
+        write_setting(self.root, 'default', gated)
+        write_setting(self.root, 'default_gatefrozen', frozen, **overrides)
+        return gate_comparison(self.root, 'default', 'gate_frozen')
+
+    def test_frozen_comparison_pairs_the_learned_gate_with_the_frozen_one(self):
+        table = self.compare_frozen([0.9, 0.8, 0.9, 0.8, 0.9], [0.8] * 5)
+        self.assertEqual(list(table.columns), ['fold', 'gated', 'gate_frozen', 'delta'])
+        self.assertAlmostEqual(table['gate_frozen'].iloc[-1], 0.8)
+        self.assertAlmostEqual(table['delta'].iloc[-1], 0.06)
+
+    def test_g3_needs_the_learned_gate_mean_above_the_frozen_gate(self):
+        self.assertTrue(judge_gate_learning(self.compare_frozen([0.86] * 5, [0.85] * 5)))
+        self.assertFalse(judge_gate_learning(self.compare_frozen([0.85] * 5, [0.86] * 5)))
+
+    def test_g3_fails_on_a_tie(self):
+        self.assertFalse(judge_gate_learning(self.compare_frozen([0.86] * 5, [0.86] * 5)))
+
+    def test_refuses_a_frozen_run_recorded_with_a_fixed_gate(self):
+        with self.assertRaises(RuntimeError):
+            self.compare_frozen([0.86] * 5, [0.85] * 5, overrides={'gate': 'fixed'})
 
     def test_baseline_is_the_fold_mean_of_the_original_design(self):
         write_setting(self.root, 'default', [0.8, 0.9, 0.8, 0.9, 0.85])
