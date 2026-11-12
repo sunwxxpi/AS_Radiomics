@@ -1,6 +1,7 @@
 """test 83 의 분할 성능 산출 — Supplementary Table 1 과 Supplementary Figure 1 의 케이스 선정.
 
-예측은 `Dataset004_mix_KUDH0467rm` 의 out-of-fold 마스크이고 정답은 `Dataset004_gt` 의 GT 마스크다.
+예측은 `Dataset005_pred` 의 test 마스크이고 정답은 `Dataset005_gt` 의 GT 마스크다.
+test 마스크는 development 로만 학습한 fold 모델 다섯의 앙상블이 낸 것이어야 한다. 한 fold 모델의 것이 섞이면 멈춘다.
 이 코호트의 Dice 는 양봉이라 mean ± SD 만 적으면 오해를 만들어 median(IQR) 과 실패 건수를 같이 낸다.
 """
 
@@ -11,8 +12,10 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 
-PRED_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset004_mix_KUDH0467rm'
-GT_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset004_gt'
+PRED_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset005_pred'
+GT_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset005_gt'
+TEST_CASES = 83
+TEST_MASK_MODEL = 'ensemble'
 CLASS_ORDER = ['normal', 'nonsevere', 'severe']
 CLASS_LABEL = {'normal': 'Normal', 'nonsevere': 'Non-severe AS', 'severe': 'Severe AS'}
 FAILURE_THRESHOLD = 0.5
@@ -40,25 +43,19 @@ def jaccard(pred, gt):
     return int((pred & gt).sum()) / union
 
 
-def is_in_sample(row):
-    """예측에 쓴 fold 모델이 그 환자를 학습했는지. nnU-Net fold k 는 fold k 를 빼고 학습한다."""
-    if not row['has_gt']:
-        return False
-    if row['mask_source'] == 'gt':
-        return True
-    return row['source_fold'] != row['assigned_fold']
-
-
 def collect(pred_dataset_dir, gt_dataset_dir):
-    """test 83 의 케이스별 DSC · IoU. 파일명은 두 데이터셋이 같은 재분할 번호를 쓴다."""
+    """test 의 케이스별 DSC · IoU. 파일명은 두 데이터셋이 같다."""
     source = pd.read_csv(os.path.join(pred_dataset_dir, 'mask_source.csv'))
-    assignment = pd.read_csv(os.path.join(pred_dataset_dir, 'fold_assignment.csv'))
+    cohort = pd.read_csv(os.path.join(pred_dataset_dir, 'cohort.csv'))
     test = source[source['split'] == 'val'].merge(
-        assignment[['patient_id', 'new_label_file']], on='patient_id', validate='one_to_one')
-    if len(test) != 83:
-        raise VerificationError(f"test 가 83건이 아니다: {len(test)}건")
+        cohort[['patient_id', 'severity', 'new_label_file']], on='patient_id', validate='one_to_one')
+    if len(test) != TEST_CASES:
+        raise VerificationError(f"test 가 {TEST_CASES}건이 아니다: {len(test)}건")
     if not test['has_gt'].all():
         raise VerificationError("test 에 GT 미보유 케이스가 있다")
+    single = int((test['model'] != TEST_MASK_MODEL).sum())
+    if single:
+        raise VerificationError(f"test 마스크 {single}건이 {TEST_MASK_MODEL} 의 것이 아니다")
 
     rows = []
     for _, row in test.iterrows():
@@ -76,8 +73,7 @@ def collect(pred_dataset_dir, gt_dataset_dir):
                      'label_file': row['new_label_file'],
                      'dsc': dice(pred, gt), 'iou': jaccard(pred, gt),
                      'gt_voxels': int(gt.sum()), 'pred_voxels': int(pred.sum()),
-                     'assigned_fold': row['assigned_fold'], 'source_fold': row['source_fold'],
-                     'mask_source': row['mask_source'], 'in_sample': is_in_sample(row)})
+                     'mask_source': row['source']})
     return pd.DataFrame(rows)
 
 
@@ -110,20 +106,16 @@ def print_table(summary):
 
 
 def print_figure_candidates(df, n_show):
-    """Supplementary Figure 1 후보 — severity 별로 자기 그룹 median 에 가까운 순.
-
-    in-sample 케이스는 대표 예시로 쓰면 안 되므로 표시해서 뺀다.
-    """
+    """Supplementary Figure 1 후보 — severity 별로 자기 그룹 median 에 가까운 순."""
     print('\n=== Supplementary Figure 1 후보 (그룹 median 근접순) ===')
     for cls in CLASS_ORDER:
         group = df[df['severity'] == cls].copy()
         median = group['dsc'].median()
         group['gap'] = (group['dsc'] - median).abs()
         print(f"\n[{CLASS_LABEL[cls]}] n={len(group)} · median DSC {median:.3f}")
-        for _, r in group.sort_values(['in_sample', 'gap']).head(n_show).iterrows():
-            flag = ' ← in-sample, 제외' if r['in_sample'] else ''
-            print(f"  {r['patient_id']}  DSC {r['dsc']:.3f}  IoU {r['iou']:.3f}  "
-                  f"GT {r['gt_voxels']:>5} · pred {r['pred_voxels']:>5} 복셀{flag}")
+        for rank, (_, r) in enumerate(group.sort_values('gap').head(n_show).iterrows(), start=1):
+            print(f"  {rank}  DSC {r['dsc']:.3f}  IoU {r['iou']:.3f}  "
+                  f"GT {r['gt_voxels']:>5} · pred {r['pred_voxels']:>5} 복셀")
 
 
 def print_diagnostics(df):
@@ -131,12 +123,9 @@ def print_diagnostics(df):
     print(f"  DSC 0 {int((df.dsc == 0).sum())}건 · 0.5 미만 {int((df.dsc < FAILURE_THRESHOLD).sum())}건 "
           f"· 0.8 이상 {int((df.dsc >= 0.8).sum())}건")
     print(f"  빈 예측 {int((df.pred_voxels == 0).sum())}건")
-    leaked = df[df.in_sample]
-    print(f"  out-of-fold 아님 {len(leaked)}건"
-          + (f" — {', '.join(f'{r.patient_id}(DSC {r.dsc:.3f})' for r in leaked.itertuples())}" if len(leaked) else ""))
     print(f"\n  실패 케이스 (DSC < {FAILURE_THRESHOLD})")
     for r in df[df.dsc < FAILURE_THRESHOLD].sort_values('dsc').itertuples():
-        print(f"    {r.patient_id} ({r.severity}) DSC {r.dsc:.3f} · GT {r.gt_voxels} · pred {r.pred_voxels}")
+        print(f"    {r.severity} DSC {r.dsc:.3f} · GT {r.gt_voxels} · pred {r.pred_voxels}")
 
 
 def main():

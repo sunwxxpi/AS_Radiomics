@@ -1,6 +1,6 @@
 """Supplementary Figure 1 — test 대표 케이스의 분할 예시를 그린다.
 
-케이스는 `eval_test_segmentation.py` 가 고른 severity 별 median 근접 케이스이고 DSC 도 그 산출물에서 읽는다.
+케이스는 `eval_test_segmentation.py` 의 산출물에서 severity 별로 DSC 가 그 그룹 median 에 가장 가까운 것을 고르고 DSC 도 거기서 읽는다.
 표시는 원본 해상도 마스크로 하되 판막 주변 60 mm 만 잘라 보여준다 — 파이프라인의 `(160,160,32)` crop 과는 무관한 표시용 창이다.
 """
 
@@ -15,10 +15,9 @@ import numpy as np
 import pandas as pd
 from matplotlib.patches import Patch, Rectangle
 
-PRED_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset004_mix_KUDH0467rm'
-GT_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset004_gt'
+PRED_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset005_pred'
+GT_DATASET_DIR = '/home/psw/AS_Radiomics/data/datasets/Dataset005_gt'
 ROW_ORDER = [('normal', 'Normal'), ('nonsevere', 'Non-severe AS'), ('severe', 'Severe AS')]
-DEFAULT_CASES = {'normal': 'KUDH0563', 'nonsevere': 'KUDH0084', 'severe': 'KUDH0086'}
 
 # 종격동 창 — 석회는 포화되지만 판막 주변 연부조직 경계가 남아 병변 위치를 읽을 수 있다.
 WINDOW_LEVEL, WINDOW_WIDTH = 40.0, 400.0
@@ -30,6 +29,15 @@ OVERLAP_COLORS = {'tp': '#2ca02c', 'fn': '#00b0f0', 'fp': '#ff7f0e'}
 
 class VerificationError(Exception):
     """케이스나 마스크가 없으면 빈 그림을 내는 대신 중단한다."""
+
+
+def default_cases(performance):
+    """severity 마다 DSC 가 그 그룹 median 에 가장 가까운 케이스."""
+    chosen = {}
+    for severity, _ in ROW_ORDER:
+        group = performance[performance['severity'] == severity]
+        chosen[severity] = group.loc[(group['dsc'] - group['dsc'].median()).abs().idxmin(), 'patient_id']
+    return chosen
 
 
 def load_case(pred_dataset_dir, gt_dataset_dir, row):
@@ -99,7 +107,7 @@ def render(cases, out_paths):
             if r == 0:
                 ax.set_title(titles[c], fontsize=9, pad=4)
         draw_scale_bar(axes[r][0], image.shape[1], case['spacing'][0])
-        axes[r][0].set_ylabel(f"{case['label']}\n{case['patient_id']}  DSC {case['dsc']:.3f}",
+        axes[r][0].set_ylabel(f"{case['label']}\nDSC {case['dsc']:.3f}",
                               fontsize=8, labelpad=6)
 
     handles = [Patch(facecolor=REF_COLOR, alpha=0.6, edgecolor=REF_COLOR, label='Reference'),
@@ -124,17 +132,17 @@ def main():
                         help='기본값은 pred_dataset_dir 의 test_seg_performance.csv')
     parser.add_argument('--out', nargs='+', required=True, help='저장 경로 (확장자로 형식 결정)')
     parser.add_argument('--case', action='append', default=[], metavar='SEVERITY=PATIENT_ID',
-                        help='기본 케이스를 바꾼다')
+                        help='median 근접 케이스 대신 쓸 케이스')
     args = parser.parse_args()
 
-    chosen = dict(DEFAULT_CASES)
+    performance_csv = args.performance_csv or os.path.join(args.pred_dataset_dir, 'test_seg_performance.csv')
+    performance = pd.read_csv(performance_csv)
+    chosen = default_cases(performance)
     for item in args.case:
         severity, patient_id = item.split('=', 1)
         chosen[severity] = patient_id
-
-    performance_csv = args.performance_csv or os.path.join(args.pred_dataset_dir, 'test_seg_performance.csv')
-    performance = pd.read_csv(performance_csv).set_index('patient_id')
-    assignment = pd.read_csv(os.path.join(args.pred_dataset_dir, 'fold_assignment.csv')).set_index('patient_id')
+    performance = performance.set_index('patient_id')
+    assignment = pd.read_csv(os.path.join(args.pred_dataset_dir, 'cohort.csv')).set_index('patient_id')
 
     cases = []
     for severity, label in ROW_ORDER:
@@ -144,13 +152,11 @@ def main():
         record = performance.loc[patient_id]
         if record['severity'] != severity:
             raise VerificationError(f"{patient_id}: severity 가 {record['severity']} 라 {severity} 행에 못 쓴다")
-        if record['in_sample']:
-            raise VerificationError(f'{patient_id}: out-of-fold 가 아니라 대표 예시로 못 쓴다')
         volume, gt_mask, pred_mask, spacing = load_case(
             args.pred_dataset_dir, args.gt_dataset_dir, assignment.loc[patient_id])
         cases.append({'patient_id': patient_id, 'label': label, 'dsc': float(record['dsc']),
                       'spacing': spacing, 'slice': display_slice(volume, gt_mask, pred_mask, spacing)})
-        print(f"{label:>14}: {patient_id} DSC {record['dsc']:.3f} · spacing {spacing[0]:.4f} mm")
+        print(f"{label:>14}: DSC {record['dsc']:.3f} · spacing {spacing[0]:.4f} mm")
 
     render(cases, args.out)
 
