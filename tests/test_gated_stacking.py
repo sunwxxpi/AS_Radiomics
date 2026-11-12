@@ -16,8 +16,8 @@ import evaluate_gated_stacking
 from gated_models.end_to_end import (AUXILIARY_VALUE_COLUMNS, DEVELOPMENT_GATE_OUTPUTS_CSV_NAME,
                                      DEVELOPMENT_PROBS_CSV_NAME, FOLD_EPOCHS_CSV_NAME, GATE_MEAN_COLUMN,
                                      PROBABILITY_VALUE_COLUMNS)
-from gated_models.stacking import (C_ORDER, INPUT_SETS, candidate_name, cross_fit, evaluate_candidates, fit_stack,
-                                   load_stage1_outputs, select_candidate, stack_inputs)
+from gated_models.stacking import (C_ORDER, INPUT_SETS, candidate_name, cross_fit, evaluate_candidates, fit_and_predict,
+                                   fit_stack, load_stage1_outputs, select_candidate, select_rows, stack_inputs)
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.development_cv import pooled
 
@@ -87,6 +87,30 @@ class StackTests(unittest.TestCase):
         np.testing.assert_array_equal(first.y_proba, moved.y_proba)
         self.assertEqual(first.fold, 1)
         self.assertEqual(len(first.case_ids), PER_FOLD)
+
+
+class FitAndPredictTests(unittest.TestCase):
+    def setUp(self):
+        self.outputs = synthetic_outputs(radiomics_head=2.0)
+
+    def test_predicting_a_fold_from_the_others_is_the_cross_fit_of_that_fold(self):
+        X = stack_inputs(self.outputs['head'], [self.outputs['radiomics_head'], self.outputs['dl_head']])
+        cross_fitted = cross_fit(X, self.outputs['y'], self.outputs['folds'], self.outputs['case_ids'], 0.1)[2]
+        held_out = self.outputs['folds'] == 3
+        proba = fit_and_predict(select_rows(self.outputs, ~held_out), select_rows(self.outputs, held_out), 'network', 0.1)
+        np.testing.assert_array_equal(proba, cross_fitted.y_proba)
+
+    def test_target_rows_do_not_enter_the_fit(self):
+        target = synthetic_outputs(seed=5, radiomics_head=2.0)
+        first = fit_and_predict(self.outputs, target, 'network', 1.0)
+        relabeled = {**target, 'y': np.roll(target['y'], 1)}
+        np.testing.assert_array_equal(fit_and_predict(self.outputs, relabeled, 'network', 1.0), first)
+        self.assertEqual(first.shape, (len(target['y']), len(CLASS_LABELS)))
+
+    def test_select_rows_keeps_every_stream_aligned(self):
+        subset = select_rows(self.outputs, self.outputs['folds'] == 2)
+        self.assertEqual({len(value) for value in subset.values()}, {PER_FOLD})
+        self.assertEqual(set(subset['folds'].tolist()), {2})
 
 
 class SelectionTests(unittest.TestCase):

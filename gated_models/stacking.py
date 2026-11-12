@@ -50,6 +50,19 @@ def cross_fit(X, y, folds, case_ids, regularization):
     return predictions
 
 
+def select_rows(outputs, mask):
+    """`outputs` 의 모든 흐름에서 같은 행만 남긴다."""
+    return {key: value[mask] for key, value in outputs.items()}
+
+
+def fit_and_predict(training, target, input_set, regularization, training_radiomics_only=None,
+                    target_radiomics_only=None):
+    """`training` 의 held-out 출력 전부로 stage 2 를 맞춰 `target` 행의 확률을 낸다. `target` 의 라벨은 쓰지 않는다."""
+    X = stack_inputs(training['head'], extra_streams(training, input_set, training_radiomics_only))
+    model = fit_stack(X, training['y'], regularization)
+    return model.predict_proba(stack_inputs(target['head'], extra_streams(target, input_set, target_radiomics_only)))
+
+
 def load_stage1_outputs(directory, fold_of_case):
     """stage 1 한 실행의 fold held-out 출력을 `case_id` 순으로 읽는다.
 
