@@ -11,8 +11,9 @@ import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
-from collect_results import (SourceLog, collect_development, criteria_margins,
+from collect_results import (SourceLog, collect_development, collect_test, criteria_margins,
                              replace_stage2_models, validate_development)
+from stats.metrics import CLASS_LABELS
 
 
 MODELS = ['Radiomics-only', 'Deep-learning-only', 'Ensemble', 'Concatenation fusion',
@@ -64,6 +65,72 @@ class CollectionTests(unittest.TestCase):
         self.assertFalse(criteria_margins(tied, MODELS[-1]).iloc[-1].passed)
         with self.assertRaises(ValueError):
             criteria_margins(tied.assign(macro_f1_mean=np.nan), MODELS[-1])
+
+
+class DevelopmentWithoutGridTests(unittest.TestCase):
+    setUp = CollectionTests.setUp
+
+    def test_the_evaluation_tables_alone_are_collected_with_the_criteria(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            evaluation, output = Path(root) / 'evaluation', Path(root) / 'out'
+            evaluation.mkdir()
+            self.summary.to_csv(evaluation / 'summary.csv', index=False)
+            self.folds.to_csv(evaluation / 'fold_metrics.csv', index=False)
+            extra = Path(root) / 'gate_ablation.csv'
+            pd.DataFrame({'stage': ['stage 1'], 'macro_auroc_delta_mean': [0.01]}).to_csv(extra, index=False)
+            log = SourceLog()
+            collect_development({'evaluation': str(evaluation), 'proposed_model': MODELS[-1],
+                                 'tables': {'gate_ablation': str(extra)}}, set(MODELS), str(output), log)
+            assert_frame_equal(pd.read_csv(output / 'metrics.csv'), self.summary)
+            self.assertEqual(len(pd.read_csv(output / 'criteria.csv')), 4)
+            assert_frame_equal(pd.read_csv(output / 'gate_ablation.csv'), pd.read_csv(extra))
+            self.assertFalse((output / 'stage2_grid.csv').exists())
+            self.assertIn(str(extra), [row['path'] for row in log.rows])
+
+
+class TestPairsTests(unittest.TestCase):
+    def write_source(self, root, name, sharpness, seed):
+        generator = np.random.default_rng(seed)
+        labels = np.repeat(np.arange(len(CLASS_LABELS)), 8)
+        logits = generator.normal(size=(len(labels), len(CLASS_LABELS)))
+        logits[np.arange(len(labels)), labels] += sharpness
+        proba = np.exp(logits) / np.exp(logits).sum(axis=1, keepdims=True)
+        frame = pd.DataFrame({'case_id': [f'CASE{index:04d}_{index:04d}' for index in range(len(labels))],
+                              'true_label_str': [CLASS_LABELS[label] for label in labels],
+                              **{f'proba_{label}': proba[:, index] for index, label in enumerate(CLASS_LABELS)}})
+        path = Path(root) / f'{name}.csv'
+        frame.to_csv(path, index=False)
+        return {'name': name, 'layout': 'dl', 'path': str(path)}, frame['case_id']
+
+    def manifest(self, root, kept):
+        proposed, case_ids = self.write_source(root, 'proposed', 3.0, 0)
+        other, _ = self.write_source(root, 'other', 1.0, 1)
+        arm, _ = self.write_source(root, 'arm', 3.0, 2)
+        window = Path(root) / 'crop_window.csv'
+        pd.DataFrame({'new_label_file': case_ids + '.nii.gz', 'fully_contained': kept}).to_csv(window, index=False)
+        return {'proposed': 'proposed', 'n_bootstrap': 50, 'sources': [proposed, other, {**arm, 'comparison': False}],
+                'subsets': {'inside': {'path': str(window), 'case_column': 'new_label_file',
+                                       'keep_column': 'fully_contained'}},
+                'pairs': [{'name': 'arm', 'model': 'proposed', 'reference': 'arm'},
+                          {'name': 'arm inside', 'model': 'proposed', 'reference': 'arm', 'subset': 'inside'}]}
+
+    def test_pairs_are_written_for_all_cases_and_for_a_subset(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            kept = np.tile([True, True, True, False], 6)
+            collect_test(self.manifest(root, kept), str(Path(root) / 'out'), SourceLog())
+            paired = pd.read_csv(Path(root) / 'out' / 'stats' / 'paired_differences.csv')
+            self.assertEqual(paired.groupby('pair', sort=False)['n_cases'].first().to_dict(),
+                             {'arm': 24, 'arm inside': 18})
+            comparison = pd.read_csv(Path(root) / 'out' / 'stats' / 'auroc_comparison.csv')
+            self.assertEqual(comparison['model'].tolist(), ['proposed', 'other'])
+
+    def test_a_subset_file_that_misses_a_test_case_stops(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()):
+            manifest = self.manifest(root, np.ones(24, dtype=bool))
+            window = manifest['subsets']['inside']['path']
+            pd.read_csv(window).iloc[1:].to_csv(window, index=False)
+            with self.assertRaises(ValueError):
+                collect_test(manifest, str(Path(root) / 'out'), SourceLog())
 
 
 class CanonicalRunTests(unittest.TestCase):

@@ -124,7 +124,7 @@ def agreement_rows(tables, point, draws, confidence):
     return pd.DataFrame(rows)
 
 
-def comparison_rows(tables, point, draws, proposed, alpha):
+def comparison_rows(tables, point, draws, proposed, alpha, confidence):
     """제안 모델 대비 Δ macro-AUROC 와 Holm–Bonferroni 조정 p 값.
 
     Δ 는 동일 재표본에서 뺀 값이고, 조정은 제안 모델을 뺀 비교 대상 수만큼 걸린다.
@@ -135,21 +135,67 @@ def comparison_rows(tables, point, draws, proposed, alpha):
 
     deltas = {name: point[proposed]['overall']['macro_auroc'] - point[name]['overall']['macro_auroc']
               for name in comparators}
-    p_values = [two_sided_p_value(reference - draws[name]['overall']['macro_auroc']) for name in comparators]
+    differences = {name: reference - draws[name]['overall']['macro_auroc'] for name in comparators}
+    p_values = [two_sided_p_value(differences[name]) for name in comparators]
     adjusted = holm_bonferroni(p_values) if comparators else np.empty(0)
 
     rows = []
     for table in tables:
         if table.name == proposed:
             rows.append({'model': table.name, 'macro_auroc': point[table.name]['overall']['macro_auroc'],
-                         'delta_macro_auroc': np.nan, 'p_value': np.nan, 'p_adjusted': np.nan,
-                         'alpha': alpha, 'significant': 'reference'})
+                         'delta_macro_auroc': np.nan, 'delta_ci_low': np.nan, 'delta_ci_high': np.nan,
+                         'p_value': np.nan, 'p_adjusted': np.nan, 'alpha': alpha, 'significant': 'reference'})
             continue
         position = comparators.index(table.name)
+        low, high = percentile_ci(differences[table.name], confidence)
         rows.append({'model': table.name, 'macro_auroc': point[table.name]['overall']['macro_auroc'],
-                     'delta_macro_auroc': deltas[table.name], 'p_value': p_values[position],
+                     'delta_macro_auroc': deltas[table.name], 'delta_ci_low': low, 'delta_ci_high': high,
+                     'p_value': p_values[position],
                      'p_adjusted': float(adjusted[position]), 'alpha': alpha,
                      'significant': 'Y' if adjusted[position] <= alpha else 'N'})
+    return pd.DataFrame(rows)
+
+
+def paired_rows(tables, pairs, n_bootstrap, random_state, confidence):
+    """짝마다 `model − reference` 의 세 지표 차이와 그 구간 · 양측 p 값.
+
+    `pairs` 의 항목은 `name` · `model` · `reference` 와, 있으면 그 케이스만 남기는 `cases` 다.
+    전체 케이스의 짝은 `analyze` 와 같은 재표본을 쓰고, 부분집합은 남긴 케이스 위에서 클래스별로 다시 뽑는다.
+    """
+    by_name = {table.name: table for table in tables}
+    computed = {}
+
+    def overall(table, keep, indices):
+        key = (table.name, keep.tobytes())
+        if key not in computed:
+            y_true, proba = table.y_true[keep], table.y_proba[keep]
+            draws = np.array([[metrics_from_predictions(y_true[drawn], proba[drawn])['overall'][metric]
+                               for metric in OVERALL_METRICS] for drawn in indices])
+            computed[key] = metrics_from_predictions(y_true, proba)['overall'], draws
+        return computed[key]
+
+    rows = []
+    for pair in pairs:
+        unknown = [pair[role] for role in ('model', 'reference') if pair[role] not in by_name]
+        if unknown:
+            raise ValueError(f"{pair['name']}: 읽은 갈래에 없는 이름: {', '.join(unknown)}")
+        model, reference = by_name[pair['model']], by_name[pair['reference']]
+        keep = np.ones(len(model.case_ids), dtype=bool)
+        if pair.get('cases') is not None:
+            keep = np.isin(model.case_ids, np.asarray(list(pair['cases']), dtype=object))
+            if not keep.any():
+                raise ValueError(f"{pair['name']}: 부분집합에 남는 케이스가 없다")
+        indices = stratified_resample_indices(model.y_true[keep], n_bootstrap, random_state)
+        (model_point, model_draws), (reference_point, reference_draws) = (overall(table, keep, indices)
+                                                                          for table in (model, reference))
+        differences = model_draws - reference_draws
+        for position, metric in enumerate(OVERALL_METRICS):
+            low, high = percentile_ci(differences[:, position], confidence)
+            rows.append({'pair': pair['name'], 'model': model.name, 'reference': reference.name,
+                         'n_cases': int(keep.sum()), 'metric': metric, 'model_value': model_point[metric],
+                         'reference_value': reference_point[metric],
+                         'delta': model_point[metric] - reference_point[metric], 'ci_low': low, 'ci_high': high,
+                         'p_value': two_sided_p_value(differences[:, position])})
     return pd.DataFrame(rows)
 
 
@@ -172,7 +218,8 @@ def analyze(manifest, tables):
         'overall_metrics.csv': overall_rows(tables, point, draws, manifest['confidence']),
         'classwise_metrics.csv': classwise_rows(tables, point, draws, manifest['confidence']),
         'agreement.csv': agreement_rows(tables, point, draws, manifest['confidence']),
-        'auroc_comparison.csv': comparison_rows(tables, point, draws, manifest['proposed'], manifest['alpha']),
+        'auroc_comparison.csv': comparison_rows(tables, point, draws, manifest['proposed'], manifest['alpha'],
+                                                manifest['confidence']),
         'sources.csv': source_rows(manifest['specs'], tables),
     }
 

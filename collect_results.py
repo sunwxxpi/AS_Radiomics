@@ -16,7 +16,7 @@ import pandas as pd
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from analyze_statistics import analyze, parse_manifest
+from analyze_statistics import analyze, paired_rows, parse_manifest
 from evaluate_end_to_end_stage2 import STAGE1_HEAD_NAME
 from stats.metrics import CLASS_LABELS, metrics_from_predictions, predicted_indices
 from stats.probability_loader import load_sources
@@ -33,6 +33,7 @@ SOURCES_CSV_NAME = 'sources.csv'
 # stage 1 sweep 표에 싣는 설정 열. fold 기록 CSV 에 fold 마다 같은 값으로 적혀 있다.
 STAGE1_SETTING_COLUMNS = ('learning_rate', 'backbone_lr_ratio', 'weight_decay', 'dropout', 'random_seed')
 STAGE2_METRIC_COLUMNS = ('accuracy_mean', 'macro_f1_mean', 'macro_auroc_mean')
+MASK_FILE_SUFFIX = '.nii.gz'
 
 
 class SourceLog:
@@ -62,8 +63,25 @@ def write_csv(frame, path):
     print(f"  저장: {path} ({len(frame)} 행)")
 
 
+def subset_cases(name, entry, case_ids, log):
+    """`keep_column` 이 참인 test 케이스. `case_column` 은 마스크 파일명이고 확장자를 뗀 것이 `case_id` 다.
+
+    test 케이스가 표에 하나라도 없으면 멈춘다. 이름이 어긋난 표는 조용히 빈 부분집합을 낸다.
+    """
+    frame = log.read_csv('test', f'subset {name}', entry['path'])
+    keep = frame.set_index(frame[entry['case_column']].str.removesuffix(MASK_FILE_SUFFIX))[entry['keep_column']]
+    missing = sorted(set(case_ids) - set(keep.index))
+    if missing or keep.index.duplicated().any():
+        raise ValueError(f"부분집합 {name}: {entry['path']} 에 test 케이스 {len(missing)}건이 없거나 케이스가 중복된다")
+    kept = keep.loc[list(case_ids)].astype(bool)
+    return kept.index[kept.to_numpy()].to_numpy()
+
+
 def collect_test(test, output_dir, log):
-    """갈래별 test 확률을 읽어 예측 · 확률 · 지표 표와 통계 다섯 표를 쓴다."""
+    """갈래별 test 확률을 읽어 예측 · 확률 · 지표 표와 통계 표를 쓴다.
+
+    `pairs` 가 있으면 짝마다 세 지표의 차이를 따로 낸다. 짝은 `comparison` 이 false 인 갈래도 쓸 수 있고 Holm 조정에 들어가지 않는다.
+    """
     everything = parse_manifest(test)
     comparison = parse_manifest({**test, 'sources': [s for s in test['sources'] if s.get('comparison', True)]})
     comparison_names = {spec.name for spec in comparison['specs']}
@@ -94,6 +112,14 @@ def collect_test(test, output_dir, log):
     comparison_tables = [table for table in tables if table.name in comparison_names]
     for filename, frame in analyze(comparison, comparison_tables).items():
         write_csv(frame, os.path.join(output_dir, STATS_DIR_NAME, filename))
+
+    if test.get('pairs'):
+        subsets = {name: subset_cases(name, entry, reference.case_ids, log)
+                   for name, entry in test.get('subsets', {}).items()}
+        pairs = [{**pair, 'cases': subsets[pair['subset']] if 'subset' in pair else None} for pair in test['pairs']]
+        write_csv(paired_rows(tables, pairs, comparison['n_bootstrap'], comparison['random_state'],
+                              comparison['confidence']),
+                  os.path.join(output_dir, STATS_DIR_NAME, 'paired_differences.csv'))
 
     return comparison_names
 
@@ -167,9 +193,20 @@ def criteria_margins(summary, proposed):
 
 
 def collect_development(development, comparison_names, output_dir, log):
-    """계측기의 여섯 갈래 표, stage 2 격자, stage 1 sweep 을 한 자리에 쓴다."""
-    rename = development.get('rename', {})
+    """계측기의 여섯 갈래 표와 `tables` 의 표를 한 자리에 쓴다. `stage2_grid` 가 있는 실험은 그 격자와 stage 1 sweep 도 쓴다."""
     evaluation = development['evaluation']
+    for name, path in development.get('tables', {}).items():
+        write_csv(log.read_csv('development', name, path), os.path.join(output_dir, f'{name}.csv'))
+    if 'stage2_grid' not in development:
+        summary = log.read_csv('development', 'summary', os.path.join(evaluation, 'summary.csv'))
+        fold_metrics = log.read_csv('development', 'fold_metrics', os.path.join(evaluation, 'fold_metrics.csv'))
+        validate_development(summary, fold_metrics, comparison_names)
+        write_csv(summary, os.path.join(output_dir, 'metrics.csv'))
+        write_csv(fold_metrics, os.path.join(output_dir, 'fold_metrics.csv'))
+        write_csv(criteria_margins(summary, development['proposed_model']), os.path.join(output_dir, 'criteria.csv'))
+        return
+
+    rename = development.get('rename', {})
 
     original_summary = log.read_csv('development', 'summary', os.path.join(evaluation, 'summary.csv'))
     original_folds = log.read_csv('development', 'fold_metrics', os.path.join(evaluation, 'fold_metrics.csv'))
