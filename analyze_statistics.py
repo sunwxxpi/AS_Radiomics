@@ -157,7 +157,7 @@ def comparison_rows(tables, point, draws, proposed, alpha, confidence):
 
 
 def paired_rows(tables, pairs, n_bootstrap, random_state, confidence):
-    """짝마다 `model − reference` 의 세 지표 차이와 그 구간 · 양측 p 값.
+    """짝마다 두 갈래의 세 지표와 구간, `model − reference` 의 차이와 그 구간 · 양측 p 값.
 
     `pairs` 의 항목은 `name` · `model` · `reference` 와, 있으면 그 케이스만 남기는 `cases` 다.
     전체 케이스의 짝은 `analyze` 와 같은 재표본을 쓰고, 부분집합은 남긴 케이스 위에서 클래스별로 다시 뽑는다.
@@ -191,9 +191,13 @@ def paired_rows(tables, pairs, n_bootstrap, random_state, confidence):
         differences = model_draws - reference_draws
         for position, metric in enumerate(OVERALL_METRICS):
             low, high = percentile_ci(differences[:, position], confidence)
+            model_low, model_high = percentile_ci(model_draws[:, position], confidence)
+            reference_low, reference_high = percentile_ci(reference_draws[:, position], confidence)
             rows.append({'pair': pair['name'], 'model': model.name, 'reference': reference.name,
                          'n_cases': int(keep.sum()), 'metric': metric, 'model_value': model_point[metric],
-                         'reference_value': reference_point[metric],
+                         'model_ci_low': model_low, 'model_ci_high': model_high,
+                         'reference_value': reference_point[metric], 'reference_ci_low': reference_low,
+                         'reference_ci_high': reference_high,
                          'delta': model_point[metric] - reference_point[metric], 'ci_low': low, 'ci_high': high,
                          'p_value': two_sided_p_value(differences[:, position])})
     return pd.DataFrame(rows)

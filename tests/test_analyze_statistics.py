@@ -64,13 +64,19 @@ class ComparisonIntervalTests(unittest.TestCase):
         manifest = parse_manifest({'proposed': 'strong', 'n_bootstrap': N_BOOTSTRAP,
                                    'sources': [{'name': name, 'layout': 'dl', 'path': 'unused'}
                                                for name in ('strong', 'weak')]})
-        comparison = analyze(manifest, tables)['auroc_comparison.csv'].set_index('model')
+        outputs = analyze(manifest, tables)
+        comparison = outputs['auroc_comparison.csv'].set_index('model')
         paired = paired_rows(tables, [{'name': 'gap', 'model': 'strong', 'reference': 'weak'}],
                              n_bootstrap=N_BOOTSTRAP, random_state=42, confidence=0.95).set_index('metric')
         for column, paired_column in (('delta_macro_auroc', 'delta'), ('delta_ci_low', 'ci_low'),
                                       ('delta_ci_high', 'ci_high'), ('p_value', 'p_value')):
             self.assertAlmostEqual(comparison.at['weak', column], paired.at['macro_auroc', paired_column])
         self.assertTrue(np.isnan(comparison.at['strong', 'delta_ci_low']))
+        overall = outputs['overall_metrics.csv'].set_index(['model', 'metric'])
+        for role, name in (('model', 'strong'), ('reference', 'weak')):
+            for bound in ('ci_low', 'ci_high'):
+                self.assertAlmostEqual(paired.at['macro_auroc', f'{role}_{bound}'],
+                                       overall.at[(name, 'macro_auroc'), bound])
 
 
 if __name__ == '__main__':
