@@ -1,8 +1,8 @@
-"""stage 1 한 실행의 fold 체크포인트로 held-out 케이스의 차원별 gate 값과 두 투영을 다시 낸다.
+"""stage 1 한 실행의 체크포인트로 차원별 gate 값과 두 투영을 다시 낸다. fold 체크포인트는 held-out 케이스에, `--test` 는 refit 체크포인트를 test 에 건다.
 
 학습은 환자별 gate 평균만 남긴다. 그 평균은 차원마다 다른 몫이 지워진 값이라, gate 분석에는 차원별 값이 따로 필요하다.
-다시 낸 융합 헤드 확률이 학습 때 남긴 held-out 확률과 다르면 멈춘다. 같은 체크포인트 · 같은 행 · 같은 스케일러여야 값이 뜻을 갖는다.
-development 만 읽는다.
+다시 낸 융합 헤드 확률이 그 실행이 남긴 확률과 다르면 멈춘다. 같은 체크포인트 · 같은 행 · 같은 스케일러여야 값이 뜻을 갖는다.
+`--test` 없이는 development 만 읽는다.
 """
 
 import argparse
@@ -19,12 +19,13 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from config import Config
 from gated_models.end_to_end import (DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_TRAIN_CONFIG,
-                                     FOLD_EPOCHS_CSV_NAME, PROBABILITY_VALUE_COLUMNS, EndToEndGatedTrainer,
-                                     build_stub_encoder)
-from gated_models.gate_values import (COMPONENTS, GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME, gate_components,
-                                      image_share, summary_rows)
+                                     FOLD_EPOCHS_CSV_NAME, MODEL_NAME, PROBABILITY_VALUE_COLUMNS, REFIT_TAG,
+                                     EndToEndGatedTrainer, build_stub_encoder)
+from gated_models.gate_values import (COMPONENTS, GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME,
+                                      TEST_GATE_VALUES_NPZ_NAME, gate_components, image_share, summary_rows)
 from stats.metrics import CLASS_LABELS
-from train_gated_end_to_end import SMOKE_TRAIN_CONFIG, write_smoke_fixture
+from train_gated_end_to_end import (PREDICTIONS_CSV_NAME, SMOKE_TRAIN_CONFIG, TEST_SOURCE_CSV_NAME, paired_test_rows,
+                                    write_smoke_fixture)
 from trainer.branches import (build_fold_splits, file_sha256, get_branch, load_features, load_fold_assignment,
                               split_by_source)
 
@@ -39,7 +40,13 @@ def parse_args():
     parser.add_argument('--run-dir', required=True, help='fold 를 다 돌린 stage 1 실행의 출력 디렉토리')
     parser.add_argument('--smoke-test', action='store_true',
                         help='train_gated_end_to_end.py --smoke-test 가 그 디렉토리에 남긴 가짜 실행을 읽는다')
-    return parser.parse_args()
+    parser.add_argument('--test', action='store_true', help='refit 체크포인트로 test 행의 값을 낸다')
+    parser.add_argument('--arm-dir', default=None,
+                        help='다른 팔의 stage 1 test 출력 디렉토리. 그 자리의 test_source.csv 가 가리키는 특징과 영상을 읽는다 (--test 와 함께)')
+    args = parser.parse_args()
+    if args.arm_dir and not args.test:
+        parser.error('--arm-dir 은 --test 와 함께 쓴다')
+    return args
 
 
 def recorded_run(run_dir):
@@ -65,14 +72,19 @@ def recorded_run(run_dir):
 def fold_values(trainer, data, train_idx, val_idx, fold):
     """fold 모델이 자기 held-out 행에 낸 gate 구성 요소와 융합 헤드 확률."""
     trainer.fit_scaler(data['X_radiomics'][train_idx], fold)
-    loader = trainer._loader(data, val_idx, trainer.test_transform, shuffle=False)
-    model = trainer._build_model(data, fold, load_encoder=False)
-    model.load_state_dict(torch.load(trainer._checkpoint_path(fold), map_location=trainer.device)['model_state_dict'])
+    return checkpoint_values(trainer, data, val_idx, fold)
+
+
+def checkpoint_values(trainer, data, rows, tag):
+    """`tag` 의 체크포인트가 `rows` 에 낸 gate 구성 요소와 융합 헤드 확률. 스케일러는 미리 맞춰 둔다."""
+    loader = trainer._loader(data, rows, trainer.test_transform, shuffle=False)
+    model = trainer._build_model(data, tag, load_encoder=False)
+    model.load_state_dict(torch.load(trainer._checkpoint_path(tag), map_location=trainer.device)['model_state_dict'])
     model.eval()
 
     outputs = {name: [] for name in (*COMPONENTS, 'proba')}
     with torch.no_grad():
-        for batch in tqdm(loader, desc=f'fold {fold}', leave=False):
+        for batch in tqdm(loader, desc=str(tag), leave=False):
             components = gate_components(model, batch['image'].to(trainer.device), batch['radiomics'].to(trainer.device))
             for name in COMPONENTS:
                 outputs[name].append(components[name].cpu().numpy())
@@ -93,6 +105,38 @@ def check_probabilities(run_dir, case_ids, proba):
     return gap
 
 
+def extract_test(trainer, development_df, test_df, run_dir, arm_dir):
+    """refit 체크포인트가 test 행에 낸 값을 그 팔의 test 출력 디렉토리에 쓴다."""
+    test_dir, base_dir = run_dir, None
+    if arm_dir:
+        test_dir = os.path.abspath(arm_dir)
+        source = pd.read_csv(os.path.join(test_dir, TEST_SOURCE_CSV_NAME)).iloc[0]
+        if os.path.abspath(source['stage1_dir']) != run_dir:
+            raise RuntimeError(f"{test_dir} 는 {source['stage1_dir']} 의 망으로 낸 출력이다")
+        if file_sha256(source['features']) != source['features_sha256']:
+            raise RuntimeError(f"{source['features']} 이 test 추론 때와 다른 파일이다")
+        test_df, base_dir = paired_test_rows(source['features'], get_branch('gated'), test_df), source['base_dir']
+
+    trainer.fit_refit_scaler(development_df)
+    data = trainer.prepare_data(test_df, fit=False, base_dir=base_dir)
+    values = checkpoint_values(trainer, data, np.arange(len(test_df)), REFIT_TAG)
+
+    path = os.path.join(test_dir, PREDICTIONS_CSV_NAME)
+    recorded = pd.read_csv(path).set_index('case_id')
+    if sorted(recorded.index) != sorted(data['case_ids']):
+        raise RuntimeError(f"{path}: test 확률의 케이스가 이번 test 행과 다르다")
+    columns = [f'{MODEL_NAME}_{label}_probability' for label in CLASS_LABELS]
+    gap = np.abs(recorded.loc[data['case_ids'], columns].to_numpy(dtype=float) - values.pop('proba')).max()
+    if gap > PROBABILITY_TOLERANCE:
+        raise RuntimeError(f"{path}: 체크포인트로 다시 낸 test 확률이 기록과 최대 {gap:.4f} 다르다")
+    print(f"  다시 낸 test 확률과 기록의 최대 차 {gap:.2e}")
+
+    np.savez_compressed(os.path.join(test_dir, TEST_GATE_VALUES_NPZ_NAME), case_ids=data['case_ids'].astype(str),
+                        true_labels=np.asarray(CLASS_LABELS)[data['y']],
+                        image_share=image_share(*(values[name] for name in COMPONENTS)), **values)
+    print(f"  저장: {os.path.join(test_dir, TEST_GATE_VALUES_NPZ_NAME)} ({len(test_df)}건)")
+
+
 def main():
     args = parse_args()
     run_dir = os.path.abspath(args.run_dir)
@@ -100,7 +144,7 @@ def main():
         write_smoke_fixture(os.path.join(run_dir, 'fixture'))
     run = recorded_run(run_dir)
 
-    development_df, _ = split_by_source(load_features(run['features'], get_branch('gated')))
+    development_df, test_df = split_by_source(load_features(run['features'], get_branch('gated')))
     fold_of_case = load_fold_assignment(run['fold_assignment'])
     trainer = EndToEndGatedTrainer(
         output_dir=run_dir,
@@ -108,6 +152,9 @@ def main():
         model_config={**END_TO_END_MODEL_CONFIG, **{name: run[name] for name in MODEL_COLUMNS},
                       'fusion_dim': int(run['fusion_dim'])},
         encoder_factory=functools.partial(build_stub_encoder, Config.DL_EMBEDDING_DIM) if args.smoke_test else None)
+    if args.test:
+        extract_test(trainer, development_df, test_df, run_dir, args.arm_dir)
+        return
     data = trainer.prepare_data(development_df)
 
     case_ids, folds, labels, outputs = [], [], [], []

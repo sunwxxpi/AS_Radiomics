@@ -10,6 +10,7 @@ import torch
 from stats.metrics import CLASS_LABELS
 
 GATE_VALUES_NPZ_NAME = 'development_gate_values.npz'
+TEST_GATE_VALUES_NPZ_NAME = 'test_gate_values.npz'
 GATE_VALUE_SUMMARY_CSV_NAME = 'gate_value_summary.csv'
 COMPONENTS = ('gate', 'radiomics_projection', 'dl_projection')
 

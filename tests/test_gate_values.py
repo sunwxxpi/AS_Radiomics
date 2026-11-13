@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 
+import nibabel as nib
 import numpy as np
 import pandas as pd
 import torch
@@ -14,10 +15,11 @@ import torch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from gated_models.end_to_end import (DEVELOPMENT_GATE_OUTPUTS_CSV_NAME, DEVELOPMENT_PROBS_CSV_NAME,
-                                     EndToEndGatedClassifier, build_stub_encoder)
-from gated_models.gate_values import (GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME, association_rows,
-                                      class_rows, dimension_association_rows, gate_components, gate_shift,
-                                      image_share, summary_rows)
+                                     TEST_GATE_OUTPUTS_CSV_NAME, EndToEndGatedClassifier, build_stub_encoder)
+from gated_models.gate_values import (GATE_VALUE_SUMMARY_CSV_NAME, GATE_VALUES_NPZ_NAME, TEST_GATE_VALUES_NPZ_NAME,
+                                      association_rows, class_rows, dimension_association_rows, gate_components,
+                                      gate_shift, image_share, summary_rows)
+from train_gated_end_to_end import PREDICTIONS_CSV_NAME
 
 RADIOMICS_DIM, DL_DIM, FUSION_DIM, CLASSES = 6, 8, 5, 3
 
@@ -161,6 +163,71 @@ class ExtractGateValuesTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('held-out 확률', result.stdout + result.stderr)
             self.assertFalse(os.path.exists(os.path.join(other, GATE_VALUES_NPZ_NAME)))
+
+
+class ExtractTestGateValuesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.run_dir = os.path.join(cls.directory.name, 'run')
+        for stage in ('all', 'test'):
+            cls.trained = run_script('train_gated_end_to_end.py', cls.run_dir, '--output-dir', cls.run_dir,
+                                     '--stage', stage)
+        cls.arm_dir = os.path.join(cls.directory.name, 'arm')
+        features_path, base_dir = cls.other_arm(os.path.join(cls.directory.name, 'arm_inputs'))
+        cls.arm = run_script('train_gated_end_to_end.py', cls.run_dir, '--output-dir', cls.run_dir, '--stage', 'test',
+                             '--test-features', features_path, '--test-base-dir', base_dir,
+                             '--test-output-dir', cls.arm_dir)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    @classmethod
+    def other_arm(cls, root):
+        """test 행의 radiomics 와 영상을 바꾼 다른 팔 한 벌. 케이스 이름은 fixture 의 test 행과 같다."""
+        fixture = os.path.join(cls.run_dir, 'fixture')
+        features = pd.read_csv(os.path.join(fixture, 'features.csv'))
+        features = features[features['data_source'] == 'val'].copy()
+        radiomics = [column for column in features.columns if column.startswith('original_')]
+        features[radiomics] = features[radiomics] + 1.0
+        images = os.path.join(root, 'dataset', 'imagesVal')
+        os.makedirs(images)
+        features.to_csv(os.path.join(root, 'features.csv'), index=False)
+        for name in os.listdir(os.path.join(fixture, 'imagesVal')):
+            volume = nib.load(os.path.join(fixture, 'imagesVal', name))
+            nib.save(nib.Nifti1Image(np.asanyarray(volume.dataobj)[::-1].copy(), volume.affine),
+                     os.path.join(images, name))
+        return os.path.join(root, 'features.csv'), os.path.join(root, 'dataset')
+
+    def check(self, result, directory):
+        self.assertEqual(result.returncode, 0, result.stdout[-2000:] + result.stderr[-2000:])
+        values = np.load(os.path.join(directory, TEST_GATE_VALUES_NPZ_NAME))
+        recorded = pd.read_csv(os.path.join(directory, TEST_GATE_OUTPUTS_CSV_NAME)).set_index('case_id')
+        predictions = pd.read_csv(os.path.join(directory, PREDICTIONS_CSV_NAME)).set_index('case_id')
+        self.assertEqual(sorted(values['case_ids'].tolist()), sorted(recorded.index))
+        self.assertEqual(values['true_labels'].tolist(), predictions.loc[values['case_ids'], 'actual_label'].tolist())
+        np.testing.assert_allclose(values['gate'].mean(axis=1), recorded.loc[values['case_ids'], 'gate_mean'],
+                                   atol=1e-5)
+        self.assertTrue(((values['image_share'] > 0) & (values['image_share'] < 1)).all())
+        return values
+
+    def test_test_rows_are_extracted_with_the_refit_weights_for_both_arms(self):
+        self.assertEqual(self.trained.returncode, 0, self.trained.stdout[-2000:])
+        self.assertEqual(self.arm.returncode, 0, self.arm.stdout[-2000:])
+        own = self.check(run_script('extract_gate_values.py', self.run_dir, '--run-dir', self.run_dir, '--test'),
+                         self.run_dir)
+        arm = self.check(run_script('extract_gate_values.py', self.run_dir, '--run-dir', self.run_dir, '--test',
+                                    '--arm-dir', self.arm_dir), self.arm_dir)
+        self.assertEqual(own['case_ids'].tolist(), arm['case_ids'].tolist())
+        self.assertFalse(np.allclose(own['image_share'], arm['image_share']))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, GATE_VALUES_NPZ_NAME)))
+
+    def test_an_arm_directory_without_the_test_flag_is_refused(self):
+        result = run_script('extract_gate_values.py', self.run_dir, '--run-dir', self.run_dir,
+                            '--arm-dir', self.arm_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--arm-dir', result.stderr)
 
 
 if __name__ == '__main__':
