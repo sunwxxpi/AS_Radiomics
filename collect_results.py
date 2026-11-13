@@ -296,6 +296,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', default=DEFAULT_MANIFEST, help='실험 이름마다 정본 run 경로를 적은 JSON')
     parser.add_argument('--output-root', default=DEFAULT_OUTPUT_ROOT, help='실험 디렉토리를 만들 자리')
+    parser.add_argument('--experiment', default=None, help='이 이름의 실험만 모은다 (기본: manifest 의 전부)')
     args = parser.parse_args()
 
     with open(args.manifest, encoding='utf-8') as handle:
@@ -303,8 +304,11 @@ def main():
     if not manifest:
         raise ValueError(f"{args.manifest} 에 실험이 하나도 없다")
 
+    if args.experiment and args.experiment not in manifest:
+        raise ValueError(f"{args.manifest} 에 없는 실험이다: {args.experiment}")
     for name, spec in manifest.items():
-        collect_experiment(name, spec, args.output_root)
+        if args.experiment in (None, name):
+            collect_experiment(name, spec, args.output_root)
 
 
 if __name__ == '__main__':

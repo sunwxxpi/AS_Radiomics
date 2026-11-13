@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
+import collect_results
 from collect_results import (SourceLog, collect_development, collect_test, criteria_margins,
                              replace_stage2_models, validate_development)
 from stats.metrics import CLASS_LABELS
@@ -131,6 +133,23 @@ class TestPairsTests(unittest.TestCase):
             pd.read_csv(window).iloc[1:].to_csv(window, index=False)
             with self.assertRaises(ValueError):
                 collect_test(manifest, str(Path(root) / 'out'), SourceLog())
+
+
+    def run_main(self, root, *arguments):
+        manifest_path = Path(root) / 'manifest.json'
+        manifest = self.manifest(root, np.ones(24, dtype=bool))
+        manifest_path.write_text(json.dumps({'first': {'test': manifest}, 'second': {'test': manifest}}))
+        argv = ['collect_results.py', '--manifest', str(manifest_path), '--output-root', str(Path(root) / 'out'),
+                *arguments]
+        with mock.patch('sys.argv', argv), contextlib.redirect_stdout(io.StringIO()):
+            collect_results.main()
+        return sorted(path.name for path in (Path(root) / 'out').iterdir())
+
+    def test_one_named_experiment_is_collected_alone(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(self.run_main(root, '--experiment', 'second'), ['second'])
+            with self.assertRaises(ValueError):
+                self.run_main(root, '--experiment', 'absent')
 
 
 class CanonicalRunTests(unittest.TestCase):
