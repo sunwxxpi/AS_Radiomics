@@ -389,7 +389,7 @@ DL_Classification/
 
 ```
 results/                                             # collect_results.py. 위 run 들 가운데 manifest 가 정본으로 지정한 것만 모은다
-├── manifest.json                                    # 실험 이름 → 갈래별 정본 run 경로. git 이 추적하는 유일한 파일
+├── manifest.json                                    # 실험 이름 → 갈래별 정본 run 경로
 └── {실험}/
     ├── sources.csv                                  # 읽은 원본 파일 전부의 경로 · sha256 · 수집 시각
     ├── test/predictions.csv                         # 환자 × 갈래 예측 라벨
