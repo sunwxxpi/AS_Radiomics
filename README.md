@@ -18,9 +18,8 @@ python evaluate_development.py                                     # development
 python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
 python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
 python train_gated_end_to_end.py --stage folds|refit|all           # 인코더까지 여는 gated fusion 학습 (--smoke-test 로 배선만 확인)
-python extract_stage2_banks.py --fold-checkpoints <디렉토리>        # 그 fold 체크포인트별 stage 2 표현. GPU 를 쓰는 유일한 단계다
-python evaluate_end_to_end_stage2.py --banks <npz>                 # 그 표현 위에서 stage 2 입력·특징 선택·분류기를 고른다
-python predict_end_to_end_stage2.py --checkpoint-dir <디렉토리>     # refit 체크포인트로 제안 모델을 stage 2 까지 태워 test 추론. --fake-test-fold 는 test 를 안 연다
+python evaluate_gated_stacking.py --stage1-dir <디렉토리>           # stage 1 의 fold held-out 출력 위에서 stage 2 입력 묶음과 C 를 고른다. test 를 안 연다
+python predict_gated_stacking.py --stage2-dir <디렉토리>            # 고른 stage 2 를 refit 망의 test 출력에 건다. --check-folds 는 test 를 안 연다
 
 python DL_Classification/dl_cls_train.py
 python DL_Classification/dl_cls_test.py --enable_cam
@@ -116,32 +115,21 @@ gate 가 두 입력에 건 가중치 크기는 `gate_weight_norms.csv` 로 남�
 **`--encoder-init dl` 의 fold k 가중치는 fold k 를 학습에 안 썼지만 어느 epoch 을 저장할지는 fold k 의 val loss 가 골랐다.**
 그래서 그 fold 의 조기 종료가 조금 낙관적이고, test 로 넘어가는 것은 fold 별 best epoch 의 중앙값 하나다.
 
-`extract_stage2_banks.py` 는 fold k 체크포인트로 development 322행의 stage 2 표현 네 벌을 한 번에 뽑아 npz 로 낸다.
-후보가 수백이라 훑을 때마다 표현을 다시 뽑으면 GPU 가 훑기마다 다시 드는데, 이 단계를 떼어 두면 GPU 는 한 번만 돈다 (fold 5개에 5분 남짓).
-헤드의 마지막 선형층 가중치도 같이 담는다 — stage 2 를 그 가중치 쪽으로 수축시키는 후보는 표현만으로는 못 선다.
-**시작 전에 체크포인트의 내력을 본다** — fold 배정이 stage 1 때와 같은지, 특징 CSV 가 경로가 아니라 sha256 으로 같은 내용인지, fold 마다 그 `.pth` 가 정말 그 fold 의 것인지.
-마지막 것은 뽑은 헤드 직전 표현에 마지막 선형층만 더 태워 stage 1 이 남긴 held-out 확률과 대조한다. 하나라도 어긋나면 시작하지 않는다.
+`evaluate_gated_stacking.py` 는 제안 모델의 stage 2 를 고른다. test 는 읽지 않는다.
+입력은 stage 1 의 fold 망이 자기가 학습에 안 쓴 development 행에 낸 세 헤드(융합 · radiomics 보조 · 영상 보조)의 클래스 log-확률이다.
+refit 망이 development 에 낸 출력은 그 행을 외운 값이라 stage 2 재료로 쓰지 않는다.
+후보는 입력 묶음 {세 헤드, 융합 헤드 + Radiomics-only} × `C` {1e-3, 1e-4, 1e-2, 1e-1, 1} 이고, 분류기는 융합 헤드 확률 쪽으로 수축시킨 softmax 다항 LR 이다.
+fold 마다 나머지 fold 의 행으로 맞춰 그 fold 를 예측하고(cross-fit), fold 평균 macro-AUROC 로 고른다. 동률이면 앞선 후보다.
+`--gate-off-dir` 을 주면 gate-off 대조에 고른 입력 묶음을 그대로 주고 `C` 만 같은 규칙으로 따로 고른다.
+기본 출력 자리는 `<stage1-dir>/stage2` 다.
 
-`evaluate_end_to_end_stage2.py` 는 그 표현 위에서 stage 2 를 다시 고른다.
-인코더가 같이 학습되면서 gate 에 들어가는 320차원 자체가 달라져 얼린 경로에서 고른 값이 안 넘어온다.
-fold k 행은 그 체크포인트가 못 본 행이라 성적이 held-out 이고, test 는 열지 않는다.
-격자는 표현 모드 2 × stage 2 입력 4 × 특징 선택 6 × 분류기다. 분류기는 LR 이 `C` 6개 × `class_weight` 2개, 거기에 MLP1 과 헤드로 수축시키는 후보가 붙는다.
-표현 모드 `within` 은 평가 fold 체크포인트 하나로 전 행을 채우고, `oof` 는 행마다 그 행을 안 본 체크포인트로 채워 stage 2 학습 행의 암기를 없앤다.
-**`oof` 는 출처가 5벌이라 좌표계가 갈릴 수 있어, 후보를 돌리기 전에 표현만으로 체크포인트 번호를 맞혀 본다.**
-우연 수준(1/fold 수)이면 한 벌이고 1.0 에 붙으면 갈린 것이다.
-헤드로 수축시키는 후보는 헤드의 마지막 선형층이 받는 표현(`penultimate`·`penultimate_radiomics`)에 특징 선택 없이만 걸린다.
-열을 떨어뜨리면 헤드의 계수가 다른 열을 가리킨다. 정칙화를 세게 걸수록 헤드에 수렴하므로 그 후보는 구조적으로 헤드 아래로 안 내려간다.
-**stage 1 헤드 자신이 같은 표에 한 행으로 오른다.** stage 2 는 그 헤드가 낸 표현을 받으므로 헤드를 못 넘으면 두 단계 구조에서 얻은 것이 없다.
-후보 최댓값은 후보를 늘릴수록 커지므로 후보 수·후보 평균과의 거리·현재 명세의 등수를 `stage2_optimism.csv` 로 같이 남긴다.
-낸 CSV 는 전부 `stage2_` 로 시작해 `--output-dir` 을 체크포인트 디렉토리로 줘도 stage 1 의 기록을 안 덮는다.
-
-`predict_end_to_end_stage2.py` 는 제안 모델의 test 진입점이다 — refit 체크포인트 하나로 development 322 와 test 83 의 `헤드 직전 128 ⊕ radiomics 107` 을 뽑고,
-development 로 표준화와 헤드로 수축시킨 다항 LR(`--anchor-c`, 기본 1e-3)을 맞춰 test 를 추론한다. test 프레임은 스케일러도 표준화도 transform 만 받는다.
-낸 `test_cases_prediction_results.csv` · `model_validation_summary.csv` 는 `run_branch.py` 와 같은 규약이라 통계 계층이 그대로 읽는다.
-`--gt-features` 와 `--gt-base-dir` 로 GT 마스크 벌의 test 프레임을 같이 주면 **같은 fit** 으로 그 프레임도 추론해 `gt_arm/` 아래에 낸다 — 짝비교는 두 프레임이 같은 stage 2 를 지나야 성립한다.
-**`--fake-test-fold N` 은 development 의 fold N 을 test 자리에 두고 그 fold 의 체크포인트로 돈다.** 진짜 test 행은 읽지 않으므로 test 관측 횟수가 안 오른다.
-`--reference-stage2-eval` 로 계측기 출력 디렉토리를 주면 그 fold 의 성적을 `stage2_fold_metrics.csv` 의 같은 후보와 대조하고, 어긋나면 멈춘다.
-refit 체크포인트로 돌리면 test 83 을 여는 것이다.
+`predict_gated_stacking.py` 는 고른 stage 2 를 development 의 held-out 출력 전부로 한 번 맞춰 refit 망의 test 출력에 건다.
+입력 묶음과 `C` 는 `evaluate_gated_stacking.py` 가 남긴 `run_settings.csv` 에서 읽고 다시 고르지 않는다.
+입력 묶음이 `융합 헤드 + Radiomics-only` 면 Radiomics-only 의 test 확률이 따로 필요해 시작 전에 멈춘다.
+`--arm gate_off` 는 대조 쪽을 같은 방식으로 낸다. `--test-dir` 은 같은 fit 을 다른 팔(GT 마스크 팔)의 stage 1 test 출력에 걸며, 그때는 `--output-dir` 도 준다.
+팔마다 따로 맞추면 stage 2 가 달라져 두 팔의 짝비교가 깨진다.
+**`--check-folds` 는 test 를 읽지 않는다.** fold 하나씩을 test 자리에 두고 이 경로가 선택 때의 held-out 확률과 같은 값을 내는지 보고, 어긋나면 멈춘다.
+`--check-folds` 없이 돌리면 test 83 을 여는 것이다.
 
 `main.py` 의 갈래는 `config.py` 의 세 플래그로 정한다.
 
@@ -342,27 +330,22 @@ classification_runs/{dataset 이름}/gated_end_to_end/{타임스탬프}/        
 ├── gate_weight_norms.csv                         # gate 와 변환층이 두 입력에 건 입력 차원당 평균 |W|
 ├── test_cases_prediction_results.csv             # run_branch.py 와 같은 컬럼 규약
 ├── model_validation_summary.csv
-├── stage2_banks/stage2_banks.npz                 # fold 체크포인트별 development 표현 네 벌과 헤드의 마지막 선형층
-├── stage2_banks/provenance.json                  # 그 npz 의 체크포인트 · 특징 CSV sha256 · fold 배정 sha256 · sha256
 └── logs/{단계}_{타임스탬프}/log.txt                  # 실행마다 따로. fold 를 나눠 돌려도 앞선 로그가 안 지워진다
 
-classification_runs/{dataset 이름}/gated_stage2_eval/{타임스탬프}/                   # evaluate_end_to_end_stage2.py
-├── stage2_fold_metrics.csv, stage2_summary.csv   # 후보와 stage 1 헤드의 fold 별 세 지표와 mean ± sd
-├── stage2_candidates.csv                         # 후보 이름을 표현 모드 · 입력 · 특징 선택 · 분류기로 푼 표
-├── stage2_axis_means.csv                         # 축마다 그 값을 고른 후보들의 macro-AUROC 평균과 최댓값
-├── stage2_optimism.csv                           # 후보 수 · 후보 평균과 최댓값의 거리 · 현재 명세의 등수 · 헤드를 넘은 후보 수
-├── stage2_coordinate_check.csv                   # 표현만으로 체크포인트 번호를 맞히는 정확도. oof 표현의 좌표계가 한 벌인지
-├── stage2_paired.csv                             # 1위 후보와의 fold 별 Δ. 순위가 식별된 것인지 보는 자리
-├── stage2_run_settings.csv                       # 이 계측이 읽은 bank · 특징 CSV · fold 배정과 그 sha256, 격자와 후보 수
-└── logs/{타임스탬프}/log.txt                        # 실행마다 따로. 같은 자리에 다시 돌려도 앞선 내력이 안 지워진다
+{stage 1 디렉토리}/stage2/                                                          # evaluate_gated_stacking.py
+├── selection.csv                                 # 후보(입력 묶음 × C)별 fold 평균 세 지표와 고른 후보
+├── fold_metrics.csv                              # 후보 · fold 별 세 지표
+├── development_probabilities.csv                 # 고른 후보의 cross-fit held-out 확률
+├── gate_off_selection.csv, gate_off_development_probabilities.csv, gate_ablation.csv   # --gate-off-dir 을 줬을 때
+├── run_settings.csv                              # stage 1 · gate-off 디렉토리, 특징 CSV 와 sha256, 고른 입력 묶음과 C
+└── logs/{타임스탬프}/log.txt
 
-classification_runs/{dataset 이름}/gated_end_to_end_stage2/{타임스탬프}/             # predict_end_to_end_stage2.py (--fake-test-fold N 은 fake_test_fold_{N}_{타임스탬프}/)
-├── test_cases_prediction_results.csv             # 예측 마스크 벌 test. run_branch.py 와 같은 컬럼 규약
+{stage2 디렉토리}/test/{arm}/                                                        # predict_gated_stacking.py
+├── test_cases_prediction_results.csv             # run_branch.py 와 같은 컬럼 규약
 ├── model_validation_summary.csv
-├── gt_arm/                                       # --gt-features 를 줬을 때 GT 마스크 벌 test 를 같은 fit 으로 추론한 같은 두 파일
-├── stage2_settings.csv                           # 체크포인트 · 특징 CSV · GT 벌과 그 sha256 · stage 2 입력과 C · 가짜 test fold · 행 수
-├── fake_test_check.csv                           # --reference-stage2-eval 을 줬을 때 계측기의 같은 fold 성적과의 Δ
-└── log.txt
+├── stage2_test_settings.csv                      # stage 2 · stage 1 · test 출력 디렉토리, 입력 묶음과 C, 행 수
+├── fold_check.csv                                # --check-folds 일 때 선택 때의 held-out 확률과의 차
+└── logs/{타임스탬프}/log.txt
 
 extracted_features/{mode}/
 ├── {dataset 이름}[_{출처}]/features.csv              # case_id · severity · data_source + radiomics 107(이름순) + DL embedding 320(번호순)

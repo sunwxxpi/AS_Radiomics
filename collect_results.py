@@ -17,7 +17,6 @@ import pandas as pd
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from analyze_statistics import analyze, paired_rows, parse_manifest
-from evaluate_end_to_end_stage2 import STAGE1_HEAD_NAME
 from stats.metrics import CLASS_LABELS, metrics_from_predictions, predicted_indices
 from stats.probability_loader import load_sources
 from trainer.branches import file_sha256
@@ -33,6 +32,8 @@ SOURCES_CSV_NAME = 'sources.csv'
 # stage 1 sweep 표에 싣는 설정 열. fold 기록 CSV 에 fold 마다 같은 값으로 적혀 있다.
 STAGE1_SETTING_COLUMNS = ('learning_rate', 'backbone_lr_ratio', 'weight_decay', 'dropout', 'random_seed')
 STAGE2_METRIC_COLUMNS = ('accuracy_mean', 'macro_f1_mean', 'macro_auroc_mean')
+# 이미 남아 있는 stage2_summary.csv 에 적힌 stage 1 헤드 행 이름이라, 바꾸면 그 sweep 을 못 읽는다.
+STAGE1_HEAD_NAME = 'stage 1 head'
 MASK_FILE_SUFFIX = '.nii.gz'
 
 

@@ -11,17 +11,6 @@ from scipy.special import logsumexp, softmax
 ANCHORED_MAX_ITER = 1000
 
 
-def scale_anchor(weight, bias, mean, scale):
-    """원래 좌표계의 `(weight, bias)` 를 `StandardScaler` 가 옮긴 좌표계로 바꾼다.
-
-    stage 2 분류기는 표준화된 특징을 받는데 헤드의 가중치는 표준화 전 표현에 걸려 있어, 그대로 두면 다른 함수를 가리킨다.
-    `scale` 이 1 로 놓이는 분산 0 특징은 표준화가 상수 0 을 내므로 그 몫이 절편으로 넘어간다.
-    """
-    weight = np.asarray(weight, dtype=float)
-    return weight * np.asarray(scale, dtype=float), np.asarray(bias, dtype=float) + weight @ np.asarray(mean,
-                                                                                                        dtype=float)
-
-
 class HeadAnchoredLogisticRegression:
     """계수를 `(weight, bias)` 쪽으로 수축시킨 다항 로지스틱 회귀.
 
