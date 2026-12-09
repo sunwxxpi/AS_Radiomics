@@ -28,7 +28,7 @@ from gated_models.end_to_end import (AUXILIARY_HEADS, AUXILIARY_VALUE_COLUMNS, D
                                      DEVELOPMENT_PROBS_CSV_NAME, END_TO_END_MODEL_CONFIG, END_TO_END_RANDOM_SEED,
                                      END_TO_END_TRAIN_CONFIG, ENCODER_INITS, FOLD_EPOCHS_CSV_NAME, GATE_MEAN_COLUMN,
                                      MODEL_NAME, PROBABILITY_COLUMNS, EPOCH_LOSS_AGGREGATION, REFIT_CHECKPOINT_NAME,
-                                     TEST_GATE_OUTPUTS_CSV_NAME, EndToEndGatedTrainer, build_stub_encoder)
+                                     FUSIONS, TEST_GATE_OUTPUTS_CSV_NAME, EndToEndGatedTrainer, build_stub_encoder)
 from gated_models.modal_gate import GATES
 from DL_Classification.dl_cls_rules import refit_end_epoch
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
@@ -90,6 +90,10 @@ def parse_args():
     sweep.add_argument('--modality-dropout', type=float, default=None,
                        help='학습 샘플마다 한 모달의 입력을 지울 확률')
     sweep.add_argument('--aux-weight', type=float, default=None, help='모달별 보조 헤드 손실의 가중 λ')
+    sweep.add_argument('--fusion', default=None, choices=list(FUSIONS),
+                       help='mlp: 투영 둘을 gate 로 섞어 MLP 헤드에, sparse_experts: 두 전문가의 로짓을 환자별 gate 로 섞는다')
+    sweep.add_argument('--l1-strength', type=float, default=None,
+                       help='sparse_experts 의 radiomics 전문가에 거는 group lasso 세기. 한 step 의 문턱이 학습률 × 이 값이다')
     sweep.add_argument('--epochs', type=int, default=None)
     sweep.add_argument('--patience', type=int, default=None)
     args = parser.parse_args()
@@ -105,7 +109,8 @@ def config_overrides(args):
     train = {key: getattr(args, key) for key in ('learning_rate', 'backbone_lr_ratio', 'weight_decay',
                                                  'epochs', 'patience')
              if getattr(args, key) is not None}
-    model = {key: getattr(args, key) for key in ('dropout', 'gate', 'modality_dropout', 'aux_weight')
+    model = {key: getattr(args, key) for key in ('dropout', 'gate', 'modality_dropout', 'aux_weight', 'fusion',
+                                                 'l1_strength')
              if getattr(args, key) is not None}
     return train, model
 
@@ -173,7 +178,7 @@ def write_smoke_fixture(root):
 def run_settings(args, trainer, encoder_init):
     """fold 기록 한 행마다 붙일 실행 설정. 이것이 없으면 다른 설정으로 돌린 fold 위에 refit 이 그냥 얹힌다."""
     assignment_path = args.fold_assignment or Config.get_dl_fold_assignment_path()
-    return {
+    settings = {
         'features': os.path.abspath(args.features),
         # 같은 경로가 다른 값으로 덮이므로 경로로는 같은 CSV 인지 못 가린다.
         'features_sha256': file_sha256(args.features),
@@ -197,6 +202,10 @@ def run_settings(args, trainer, encoder_init):
         'random_seed': trainer.random_seed,
         'epoch_loss_aggregation': EPOCH_LOSS_AGGREGATION,
     }
+    # mlp 융합의 기록에는 이 둘을 안 남긴다 — 넣으면 이 열이 없는 기존 fold 기록 위에서 refit · test 가 멈춘다.
+    if trainer.model_config.get('fusion', 'mlp') != 'mlp':
+        settings.update(fusion=trainer.model_config['fusion'], l1_strength=trainer.model_config['l1_strength'])
+    return settings
 
 
 @contextlib.contextmanager

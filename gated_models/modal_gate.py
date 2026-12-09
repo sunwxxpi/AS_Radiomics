@@ -66,3 +66,7 @@ class ModalGateFusion(nn.Module):
         fused = self.dropout(z * h_d + (1 - z) * h_r)
         return {'logits': self.classifier(fused), 'radiomics_logits': self.radiomics_head(h_r),
                 'dl_logits': self.dl_head(h_d), 'gate': z}
+
+    def tracked_layers(self):
+        return {'gate': self.gate_layer, 'radiomics_projection': self.radiomics_projection,
+                'dl_projection': self.dl_projection}

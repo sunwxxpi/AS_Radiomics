@@ -9,6 +9,7 @@ import math
 import os
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 from monai.data import worker_init_fn
@@ -23,6 +24,7 @@ from DL_Classification.dl_cls_dataset import build_transforms, load_nifti_image
 from DL_Classification.dl_cls_model import nnUNetClassificationModel
 from gated_models.gated_trainer import set_seed as set_torch_seed
 from gated_models.modal_gate import ModalGateFusion
+from gated_models.sparse_experts import SparseExpertFusion
 from stats.metrics import CLASS_LABELS, metrics_from_predictions
 from trainer.branches import build_fold_splits, radiomics_columns, select_folds
 from trainer.development_cv import FoldPrediction
@@ -35,6 +37,7 @@ ENCODER_INITS = ('coca', 'dl')
 # 그 체크포인트를 다시 읽는 쪽이 자기 입력을 여기에 견줘야 하므로 파일 이름과 컬럼 규약을 쓰는 쪽과 읽는 쪽이 같이 본다.
 FOLD_EPOCHS_CSV_NAME = 'gated_fold_best_epochs.csv'
 DEVELOPMENT_PROBS_CSV_NAME = 'development_probabilities.csv'
+RADIOMICS_EXPERT_CSV_NAME = 'radiomics_expert_{tag}.csv'
 
 MODEL_NAME = 'GatedEndToEnd'
 PROBABILITY_VALUE_COLUMNS = tuple(f'{MODEL_NAME}_proba_{label}' for label in CLASS_LABELS)
@@ -72,7 +75,12 @@ END_TO_END_MODEL_CONFIG = {
     'gate': 'learned',
     'modality_dropout': 0.2,
     'aux_weight': 0.5,
+    'fusion': 'mlp',
+    'l1_strength': 0.0,
 }
+
+# mlp: 투영 둘을 gate 로 섞어 MLP 헤드에 넘긴다. sparse_experts: 두 전문가의 로짓을 환자별 gate 로 섞고 radiomics 전문가에 group lasso 를 건다.
+FUSIONS = ('mlp', 'sparse_experts')
 
 END_TO_END_RANDOM_SEED = 50
 EPOCH_LOSS_AGGREGATION = 'class_weighted_mean_v1'
@@ -132,14 +140,21 @@ class EndToEndGatedClassifier(nn.Module):
     """
 
     def __init__(self, backbone, radiomics_dim, dl_dim, num_classes, fusion_dim=128, hidden_dims=(256, 128),
-                 dropout=0.3, gate='learned', modality_dropout=0.0, aux_weight=0.0):
+                 dropout=0.3, gate='learned', modality_dropout=0.0, aux_weight=0.0, fusion='mlp', l1_strength=0.0):
         super().__init__()
         if not 0.0 <= modality_dropout <= 1.0:
             raise ValueError(f"modality dropout 이 {modality_dropout} 이다")
+        if fusion not in FUSIONS:
+            raise ValueError(f"모르는 융합 {fusion} (가능: {', '.join(FUSIONS)})")
         self.backbone = backbone
         self.embedding_norm = nn.BatchNorm1d(dl_dim)
-        self.fusion = ModalGateFusion(radiomics_dim=radiomics_dim, dl_dim=dl_dim, num_classes=num_classes,
-                                      fusion_dim=fusion_dim, hidden_dims=tuple(hidden_dims), dropout=dropout, gate=gate)
+        if fusion == 'mlp':
+            self.fusion = ModalGateFusion(radiomics_dim=radiomics_dim, dl_dim=dl_dim, num_classes=num_classes,
+                                          fusion_dim=fusion_dim, hidden_dims=tuple(hidden_dims), dropout=dropout,
+                                          gate=gate)
+        else:
+            self.fusion = SparseExpertFusion(radiomics_dim=radiomics_dim, dl_dim=dl_dim, num_classes=num_classes,
+                                             dropout=dropout, gate=gate, l1_strength=l1_strength)
         self.modality_dropout = modality_dropout
         self.aux_weight = aux_weight
 
@@ -179,6 +194,12 @@ class EndToEndGatedClassifier(nn.Module):
     def forward(self, images, radiomics):
         return self.parts(images, radiomics)['logits']
 
+    def proximal_step(self, step_size):
+        """optimizer step 뒤에 부른다. 융합에 sparsity 벌점이 없으면 아무것도 안 한다."""
+        step = getattr(self.fusion, 'proximal_step', None)
+        if step is not None:
+            step(step_size)
+
     def training_loss(self, images, radiomics, labels, criterion):
         """`(융합 헤드 로짓, 융합 헤드 손실, 역전파할 손실)`.
 
@@ -202,11 +223,8 @@ class EndToEndGatedClassifier(nn.Module):
 
 
 def fusion_weights(model):
-    """gate 와 두 투영 층의 가중치 사본. 학습 전에 떠 두면 `fusion_weight_changes` 가 그 뒤의 움직임을 잰다."""
-    fusion = model.fusion
-    return {name: layer.weight.detach().cpu().clone()
-            for name, layer in (('gate', fusion.gate_layer), ('radiomics_projection', fusion.radiomics_projection),
-                                ('dl_projection', fusion.dl_projection))}
+    """gate 와 모달별 층의 가중치 사본. 학습 전에 떠 두면 `fusion_weight_changes` 가 그 뒤의 움직임을 잰다."""
+    return {name: layer.weight.detach().cpu().clone() for name, layer in model.fusion.tracked_layers().items()}
 
 
 def fusion_weight_changes(model, initial):
@@ -215,16 +233,20 @@ def fusion_weight_changes(model, initial):
     두 입력이 다 정규화돼 들어오므로 두 열을 그대로 견줄 수 있다. gate 가 한 모달의 열만 움직였다면 그 모달을 보고 몫을 정하는 것이다.
     """
     def relative(now, before):
-        return float(torch.linalg.norm(now - before) / torch.linalg.norm(before))
+        # 0 에서 시작한 층(sparse 융합의 radiomics 전문가)은 비를 못 내므로 움직인 크기 그대로다.
+        scale = torch.linalg.norm(before)
+        return float(torch.linalg.norm(now - before) / (scale if scale > 0 else 1.0))
 
     current = fusion_weights(model)
     radiomics_dim = model.fusion.radiomics_dim
-    return {
+    changes = {
         'gate_radiomics_change': relative(current['gate'][:, :radiomics_dim], initial['gate'][:, :radiomics_dim]),
         'gate_dl_change': relative(current['gate'][:, radiomics_dim:], initial['gate'][:, radiomics_dim:]),
-        'radiomics_projection_change': relative(current['radiomics_projection'], initial['radiomics_projection']),
-        'dl_projection_change': relative(current['dl_projection'], initial['dl_projection']),
     }
+    changes.update({f'{name}_change': relative(current[name], initial[name]) for name in current if name != 'gate'})
+    if hasattr(model.fusion, 'selected_features'):
+        changes['radiomics_selected'] = int(model.fusion.selected_features().sum())
+    return changes
 
 
 def macro_auroc(y_true, y_proba):
@@ -385,7 +407,9 @@ class EndToEndGatedTrainer:
             dropout=self.model_config['dropout'],
             gate=self.model_config['gate'],
             modality_dropout=self.model_config['modality_dropout'],
-            aux_weight=self.model_config['aux_weight']
+            aux_weight=self.model_config['aux_weight'],
+            fusion=self.model_config.get('fusion', 'mlp'),
+            l1_strength=self.model_config.get('l1_strength', 0.0)
         )
         return model.to(self.device)
 
@@ -436,6 +460,8 @@ class EndToEndGatedTrainer:
                     optimizer.zero_grad()
                     objective.backward()
                     optimizer.step()
+                    # 마지막 무리가 융합 쪽이다 — `_build_optimizer` 가 그 순서로 만든다.
+                    model.proximal_step(optimizer.param_groups[-1]['lr'])
                 else:
                     logits = model(images, radiomics)
                     loss = criterion(logits, labels)
@@ -453,6 +479,16 @@ class EndToEndGatedTrainer:
     def _checkpoint_path(self, tag):
         name = REFIT_CHECKPOINT_NAME if tag == REFIT_TAG else f'fold_{tag}_best_model.pth'
         return os.path.join(self.output_dir, name)
+
+    def _save_radiomics_expert(self, model, tag):
+        """sparse 융합의 radiomics 전문가 계수를 특징 한 행으로 쓴다. 열 노름이 0 인 특징은 그 망이 안 쓴 것이다."""
+        if not hasattr(model.fusion, 'selected_features'):
+            return
+        weight = model.fusion.radiomics_expert.weight.detach().cpu().numpy()
+        frame = pd.DataFrame({'feature': self.radiomics_cols, 'norm': np.linalg.norm(weight, axis=0),
+                              **{f'coef_{label}': weight[index] for index, label in enumerate(CLASS_LABELS)}})
+        frame.sort_values('norm', ascending=False).to_csv(
+            os.path.join(self.output_dir, RADIOMICS_EXPERT_CSV_NAME.format(tag=tag)), index=False)
 
     def _predict_loader(self, model, loader, description, blank=None):
         """로더가 낸 순서 그대로의 출력 — 융합 헤드 확률 `proba`, 보조 헤드 확률 `radiomics` · `dl`, 환자별 영상 몫 `gate_mean`.
@@ -535,6 +571,7 @@ class EndToEndGatedTrainer:
         # 마지막 epoch 의 가중치가 아니라 표에 오르는 그 체크포인트가 낸 확률이어야 한다.
         model.load_state_dict(torch.load(self._checkpoint_path(fold),
                                          map_location=self.device)['model_state_dict'])
+        self._save_radiomics_expert(model, f'fold_{fold}')
         y_true = data['y'][val_idx]
         outputs = self._predict_loader(model, val_loader, f'fold {fold} held-out 추론')
         best['prediction'] = FoldPrediction(fold=fold, case_ids=data['case_ids'][val_idx], y_true=y_true,
@@ -578,6 +615,7 @@ class EndToEndGatedTrainer:
 
         path = self._checkpoint_path(REFIT_TAG)
         torch.save({'model_state_dict': model.state_dict(), 'epoch': end_epoch}, path)
+        self._save_radiomics_expert(model, REFIT_TAG)
         return path, fusion_weight_changes(model, initial)
 
     def fit_refit_scaler(self, development_df):
