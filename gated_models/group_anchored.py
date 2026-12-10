@@ -13,6 +13,8 @@ from stats.metrics import CLASS_LABELS
 STACK_GROUPS = ('head', 'radiomics_head', 'dl_head', 'intercept')
 # 동률이면 앞선 후보를 고르므로 벌점이 센 쪽, 곧 묶음이 더 많이 0 인 쪽이 이긴다.
 STRENGTH_ORDER = (0.7, 0.5, 0.3, 0.2, 0.1, 0.05)
+# stage 1 출력 dict 에서 fold 모델과 무관한 원본 특징 행렬이 놓이는 키.
+RAW_KEY = 'raw'
 GROUP_MAX_ITER = 200000
 GROUP_TOLERANCE = 1e-6
 
@@ -106,22 +108,59 @@ class GroupAnchoredLogisticRegression:
         return softmax(np.asarray(X, dtype=float) @ self.coef_.T + self.intercept_, axis=1)
 
 
-def stack_groups(n_classes):
-    """융합 헤드 · radiomics 헤드 · 영상 헤드의 log-확률 칸 묶음."""
-    return [np.arange(index * n_classes, (index + 1) * n_classes) for index in range(len(STACK_GROUPS) - 1)]
+def stack_groups(n_classes, n_raw=0):
+    """융합 헤드 · radiomics 헤드 · 영상 헤드의 log-확률 칸 묶음과, 그 뒤 원본 특징 하나에 묶음 하나씩."""
+    heads = len(STACK_GROUPS) - 1
+    return ([np.arange(index * n_classes, (index + 1) * n_classes) for index in range(heads)]
+            + [np.array([heads * n_classes + index]) for index in range(n_raw)])
 
 
 def fit_group_stack(X, y, strength):
-    """융합 헤드 칸은 단위행렬, 나머지 칸은 0 에서 벗어난 정도에 헤드별 group lasso 를 건 다항 LR."""
+    """융합 헤드 칸은 단위행렬, 나머지 칸은 0 에서 벗어난 정도에 group lasso 를 건 다항 LR. 헤드 세 칸 뒤의 열은 원본 특징으로 본다."""
     n_classes = len(CLASS_LABELS)
+    n_heads = (len(STACK_GROUPS) - 1) * n_classes
     anchor = np.hstack([np.eye(n_classes), np.zeros((n_classes, X.shape[1] - n_classes))])
-    return GroupAnchoredLogisticRegression(anchor, np.zeros(n_classes), stack_groups(n_classes), strength).fit(X, y)
+    return GroupAnchoredLogisticRegression(anchor, np.zeros(n_classes), stack_groups(n_classes, X.shape[1] - n_heads),
+                                           strength).fit(X, y)
 
 
 def network_inputs(outputs):
     return stack_inputs(outputs['head'], [outputs['radiomics_head'], outputs['dl_head']])
 
 
+class GroupStack:
+    """세 헤드의 log-확률과, `outputs` 에 `RAW_KEY` 가 있으면 그 원본 특징까지 받는 group lasso stage 2.
+
+    원본 특징은 fold 모델과 무관한 값이라 held-out 행을 fold 를 넘어 이어 붙일 수 있다. 망의 표현은 fold 모델마다 좌표계가 달라 그럴 수 없다.
+    """
+
+    def __init__(self, strength):
+        self.strength = strength
+        self.model = None
+        self._center = None
+        self._scale = None
+
+    def _inputs(self, outputs):
+        X = network_inputs(outputs)
+        if self._center is None:
+            return X
+        return np.hstack([X, (outputs[RAW_KEY] - self._center) / self._scale])
+
+    def fit(self, outputs):
+        if RAW_KEY in outputs:
+            # 벌점이 계수 크기에 걸리므로 단위가 다른 특징을 그대로 넣으면 단위가 선택을 정한다.
+            self._center, self._scale = outputs[RAW_KEY].mean(axis=0), outputs[RAW_KEY].std(axis=0)
+            if np.any(self._scale == 0):
+                raise ValueError(f"학습 행에서 값이 하나뿐인 원본 특징이 {int(np.sum(self._scale == 0))}개 있다")
+        self.model = fit_group_stack(self._inputs(outputs), outputs['y'], self.strength)
+        return self
+
+    def predict_proba(self, outputs):
+        if self.model is None:
+            raise RuntimeError("fit 을 먼저 부른다")
+        return self.model.predict_proba(self._inputs(outputs))
+
+
 def fit_and_predict_group(training, target, strength):
     """`training` 의 held-out 출력 전부로 맞춰 `target` 행의 확률을 낸다. `target` 의 라벨은 쓰지 않는다."""
-    return fit_group_stack(network_inputs(training), training['y'], strength).predict_proba(network_inputs(target))
+    return GroupStack(strength).fit(training).predict_proba(target)

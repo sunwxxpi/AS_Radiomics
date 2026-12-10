@@ -8,8 +8,8 @@ import numpy as np
 from scipy.special import softmax
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gated_models.group_anchored import (STACK_GROUPS, GroupAnchoredLogisticRegression, fit_and_predict_group,
-                                         fit_group_stack, network_inputs, stack_groups)
+from gated_models.group_anchored import (RAW_KEY, STACK_GROUPS, GroupAnchoredLogisticRegression, GroupStack,
+                                         fit_and_predict_group, fit_group_stack, network_inputs, stack_groups)
 from stats.metrics import CLASS_LABELS
 from tests.test_gated_stacking import synthetic_outputs
 
@@ -82,6 +82,44 @@ class GroupStackTest(unittest.TestCase):
         outputs = synthetic_outputs(seed=8, head=1.0, radiomics_head=2.0)
         model = fit_group_stack(network_inputs(outputs), outputs['y'], 0.2)
         self.assertEqual(len(model.group_norms_), len(STACK_GROUPS))
+
+
+def with_raw(outputs, seed, informative=2.0):
+    """첫 칸만 등급을 따라가고 나머지 네 칸은 잡음인 원본 특징을 붙인다."""
+    random = np.random.RandomState(seed)
+    raw = random.normal(size=(len(outputs['y']), 5))
+    raw[:, 0] += informative * outputs['y']
+    return {**outputs, RAW_KEY: raw * 50.0 + 1000.0}
+
+
+class RawFeatureStackTest(unittest.TestCase):
+    def test_raw_features_are_one_group_each(self):
+        groups = stack_groups(N_CLASSES, n_raw=2)
+        self.assertEqual([columns.tolist() for columns in groups[len(STACK_GROUPS) - 1:]], [[9], [10]])
+
+    def test_informative_raw_feature_is_kept_and_noise_dropped(self):
+        outputs = with_raw(synthetic_outputs(seed=9, head=1.0), seed=10)
+        stack = GroupStack(0.4).fit(outputs)
+        raw_norms = stack.model.group_norms_[len(STACK_GROUPS) - 1:-1]
+        self.assertGreater(raw_norms[0], 0.0)
+        np.testing.assert_array_equal(raw_norms[1:], np.zeros(4))
+
+    def test_full_strength_reproduces_fusion_head_with_raw_features(self):
+        outputs = with_raw(synthetic_outputs(seed=11, head=1.5), seed=12)
+        np.testing.assert_allclose(fit_and_predict_group(outputs, outputs, 1.0), outputs['head'], atol=1e-12)
+
+    def test_raw_features_are_scaled_by_training_rows_only(self):
+        training = with_raw(synthetic_outputs(seed=13, head=1.0), seed=14)
+        target = with_raw(synthetic_outputs(seed=15, head=1.0), seed=16)
+        stack = GroupStack(0.2).fit(training)
+        first = {key: value[:10] for key, value in target.items()}
+        np.testing.assert_allclose(stack.predict_proba(first), stack.predict_proba(target)[:10], atol=1e-12)
+
+    def test_rejects_constant_raw_feature(self):
+        outputs = with_raw(synthetic_outputs(seed=17, head=1.0), seed=18)
+        outputs[RAW_KEY][:, 2] = 3.0
+        with self.assertRaises(ValueError):
+            GroupStack(0.2).fit(outputs)
 
 
 if __name__ == '__main__':
