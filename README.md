@@ -18,7 +18,7 @@ python evaluate_development.py                                     # development
 python check_embedding_source.py                                   # development embedding 이 한 좌표계에서 나왔는지 점검
 python extract_embedding_banks.py                                  # fold 모델별 development embedding. 계측기의 --embedding-banks 입력
 python train_gated_end_to_end.py --stage folds|refit|all           # 인코더까지 여는 gated fusion 학습 (--smoke-test 로 배선만 확인)
-python evaluate_gated_stacking.py --stage1-dir <디렉토리>           # stage 1 의 fold held-out 출력 위에서 stage 2 입력 묶음과 C 를 고른다. test 를 안 연다
+python evaluate_gated_stacking.py --stage1-dir <디렉토리>           # stage 1 의 fold held-out 출력 위에서 stage 2 의 C 를 고른다. test 를 안 연다
 python predict_gated_stacking.py --stage2-dir <디렉토리>            # 고른 stage 2 를 refit 망의 test 출력에 건다. --check-folds 는 test 를 안 연다
 
 python DL_Classification/dl_cls_train.py
@@ -118,14 +118,16 @@ gate 가 두 입력에 건 가중치 크기는 `gate_weight_norms.csv` 로 남�
 `evaluate_gated_stacking.py` 는 제안 모델의 stage 2 를 고른다. test 는 읽지 않는다.
 입력은 stage 1 의 fold 망이 자기가 학습에 안 쓴 development 행에 낸 세 헤드(융합 · radiomics 보조 · 영상 보조)의 클래스 log-확률이다.
 refit 망이 development 에 낸 출력은 그 행을 외운 값이라 stage 2 재료로 쓰지 않는다.
-후보는 입력 묶음 {세 헤드, 융합 헤드 + Radiomics-only} × `C` {1e-3, 1e-4, 1e-2, 1e-1, 1} 이고, 분류기는 융합 헤드 확률 쪽으로 수축시킨 softmax 다항 LR 이다.
+분류기는 융합 헤드 확률 쪽으로 수축시킨 softmax 다항 LR 이고, 계수가 radiomics 보조 헤드와 영상 보조 헤드 확률의 Jensen-Shannon divergence 에 선형으로 달라진다.
+후보는 `C` {1e-3, 1e-4, 1e-2, 1e-1, 1} 이다.
 fold 마다 나머지 fold 의 행으로 맞춰 그 fold 를 예측하고(cross-fit), fold 평균 macro-AUROC 로 고른다. 동률이면 앞선 후보다.
-`--gate-off-dir` 을 주면 gate-off 대조에 고른 입력 묶음을 그대로 주고 `C` 만 같은 규칙으로 따로 고른다.
+`--gate-off-dir` 을 주면 gate-off 대조의 `C` 를 같은 규칙으로 따로 고른다.
+계수를 불일치와 무관하게 둔 고정 계수 대조도 `C` 를 같은 규칙으로 골라 `fixed_selection.csv` 에 남긴다.
 기본 출력 자리는 `<stage1-dir>/stage2` 다.
 
 `predict_gated_stacking.py` 는 고른 stage 2 를 development 의 held-out 출력 전부로 한 번 맞춰 refit 망의 test 출력에 건다.
-입력 묶음과 `C` 는 `evaluate_gated_stacking.py` 가 남긴 `run_settings.csv` 에서 읽고 다시 고르지 않는다.
-입력 묶음이 `융합 헤드 + Radiomics-only` 면 Radiomics-only 의 test 확률이 따로 필요해 시작 전에 멈춘다.
+`C` 는 `evaluate_gated_stacking.py` 가 남긴 `run_settings.csv` 에서 읽고 다시 고르지 않는다.
+`--fixed-coefficients` 는 고정 계수 대조를 그 대조의 `C` 로 내고, 기본 출력 자리는 `<stage2-dir>/test/<arm>_fixed` 다.
 `--arm gate_off` 는 대조 쪽을 같은 방식으로 낸다. `--test-dir` 은 같은 fit 을 다른 팔(GT 마스크 팔)의 stage 1 test 출력에 걸며, 그때는 `--output-dir` 도 준다.
 팔마다 따로 맞추면 stage 2 가 달라져 두 팔의 짝비교가 깨진다.
 **`--check-folds` 는 test 를 읽지 않는다.** fold 하나씩을 test 자리에 두고 이 경로가 선택 때의 held-out 확률과 같은 값을 내는지 보고, 어긋나면 멈춘다.

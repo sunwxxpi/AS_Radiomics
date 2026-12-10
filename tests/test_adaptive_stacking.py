@@ -7,9 +7,11 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from gated_models.adaptive_stacking import (AdaptiveStack, adaptive_cross_fit, fit_and_predict_adaptive,
+from gated_models.adaptive_stacking import (AdaptiveStack, adaptive_cross_fit, candidate_name,
+                                            evaluate_adaptive_candidates, fit_and_predict_adaptive,
                                             modality_disagreement)
-from gated_models.stacking import fit_and_predict, select_rows
+from gated_models.stacking import C_ORDER, fit_and_predict, select_rows
+from trainer.development_cv import pooled
 from stats.metrics import CLASS_LABELS
 from tests.test_gated_stacking import synthetic_outputs
 
@@ -118,6 +120,17 @@ class AdaptiveCrossFitTest(unittest.TestCase):
             np.testing.assert_array_equal(prediction.case_ids, outputs['case_ids'][held_out])
             np.testing.assert_array_equal(prediction.y_true, outputs['y'][held_out])
             np.testing.assert_array_equal(prediction.y_proba, expected)
+
+
+class AdaptiveCandidatesTest(unittest.TestCase):
+    def test_candidates_follow_the_selection_order_and_hold_the_cross_fit(self):
+        outputs = synthetic_outputs(seed=15, head=1.0, radiomics_head=2.0, dl_head=1.0)
+        rows, predictions, candidates = evaluate_adaptive_candidates(outputs)
+        self.assertEqual(candidates['C'].tolist(), list(C_ORDER))
+        self.assertEqual(candidates['model'].tolist(), [candidate_name(value) for value in C_ORDER])
+        self.assertEqual({row['model'] for row in rows}, set(candidates['model']))
+        name = candidate_name(C_ORDER[3])
+        np.testing.assert_array_equal(pooled(predictions[name])[3], pooled(adaptive_cross_fit(outputs, C_ORDER[3]))[3])
 
 
 if __name__ == '__main__':

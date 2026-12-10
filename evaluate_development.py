@@ -20,7 +20,8 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from config import Config
 from DL_Classification.dl_cls_config import dl_probs_dir
 from evaluate_gated_stacking import RUN_SETTINGS_CSV_NAME as STAGE2_RUN_SETTINGS_CSV_NAME
-from gated_models.stacking import cross_fit, extra_streams, head_predictions, load_stage1_outputs, stack_inputs
+from gated_models.adaptive_stacking import adaptive_cross_fit
+from gated_models.stacking import head_predictions, load_stage1_outputs
 from stats.metrics import CLASS_LABELS
 from trainer.branches import (apply_branch_settings, classifier_label, default_features_path, dl_columns, file_sha256,
                               get_branch, load_features, load_fold_assignment)
@@ -81,7 +82,6 @@ def run_settings(args, gated_settings):
         'mode': args.mode,
         'gated_stage2_dir': os.path.abspath(args.gated_stage2_dir),
         'gated_stage1_dir': gated_settings['stage1_dir'],
-        'gated_stage2_input_set': gated_settings['input_set'],
         'gated_stage2_C': gated_settings['C'],
         'radiomics_classifier': classifier_label(get_branch('radiomics')),
         'concat_classifier': classifier_label(get_branch('concat')),
@@ -119,26 +119,17 @@ def weighted_ensemble(radiomics, dl, steps, pinned=None):
     return blend_predictions(radiomics, dl, weight_of_fold), weight_of_fold
 
 
-def gated_predictions(stage2_dir, features_path, fold_of_case, radiomics_predictions):
+def gated_predictions(stage2_dir, features_path, fold_of_case):
     """고른 gated stage 1 의 융합 헤드와 그 위 stage 2 stacking 의 fold held-out 예측. `(헤드 예측, stage 2 예측, 설정 행)` 을 돌려준다.
 
-    stage 2 는 고른 입력 묶음과 `C` 로 같은 fold 에서 다시 cross-fit 한다. 고르는 일은 하지 않는다.
-    `radiomics_predictions` 는 입력 묶음이 Radiomics-only 확률을 받을 때만 쓴다.
+    stage 2 는 고른 `C` 로 같은 fold 에서 다시 cross-fit 한다. 고르는 일은 하지 않는다.
     """
     settings = pd.read_csv(os.path.join(stage2_dir, STAGE2_RUN_SETTINGS_CSV_NAME)).iloc[0]
     if settings['features_sha256'] != file_sha256(features_path):
         raise RuntimeError(f"{stage2_dir} 의 stage 2 는 다른 특징 CSV 위에서 골랐다 — 여섯 갈래가 같은 입력을 봐야 한다")
 
     outputs = load_stage1_outputs(settings['stage1_dir'], fold_of_case)
-    radiomics_only = None
-    if settings['input_set'] == 'external':
-        case_ids, folds, y_true, radiomics_only = pooled(radiomics_predictions)
-        if not (np.array_equal(case_ids, outputs['case_ids']) and np.array_equal(folds, outputs['folds'])
-                and np.array_equal(y_true, outputs['y'])):
-            raise RuntimeError("Radiomics-only 의 held-out 행이 stage 1 의 것과 케이스 · fold · 라벨에서 다르다")
-    X = stack_inputs(outputs['head'], extra_streams(outputs, settings['input_set'], radiomics_only))
-    stage2 = cross_fit(X, outputs['y'], outputs['folds'], outputs['case_ids'], float(settings['C']))
-    return head_predictions(outputs), stage2, settings
+    return head_predictions(outputs), adaptive_cross_fit(outputs, float(settings['C'])), settings
 
 
 def probability_rows(predictions_by_key, fold_of_case):
@@ -244,9 +235,9 @@ def run(args, output_dir):
 
     print("\n=== Gated fusion ===")
     predictions_by_key['gated_mlp'], predictions_by_key['proposed'], gated_settings = gated_predictions(
-        args.gated_stage2_dir, args.features, fold_of_case, predictions_by_key['radiomics'])
+        args.gated_stage2_dir, args.features, fold_of_case)
     print(f"  stage 1: {gated_settings['stage1_dir']}")
-    print(f"  stage 2: 입력 {gated_settings['input_set']} · C={gated_settings['C']:g}")
+    print(f"  stage 2: C={gated_settings['C']:g}")
 
     label_of_key = dict(CANDIDATES)
     fold_rows = [row for key, _ in CANDIDATES

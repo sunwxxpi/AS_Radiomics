@@ -6,13 +6,18 @@
 """
 
 import numpy as np
+import pandas as pd
 
 from gated_models.head_anchored import HeadAnchoredLogisticRegression
-from gated_models.stacking import LOG_FLOOR, select_rows, stack_inputs
+from gated_models.stacking import C_ORDER, LOG_FLOOR, select_rows, stack_inputs
 from stats.metrics import CLASS_LABELS
-from trainer.development_cv import FoldPrediction
+from trainer.development_cv import FoldPrediction, fold_metric_rows
 
 HEAD_KEYS = ('head', 'radiomics_head', 'dl_head')
+
+
+def candidate_name(regularization):
+    return f'Adaptive(C={regularization:g})'
 
 
 def _entropy(probabilities):
@@ -86,3 +91,17 @@ def adaptive_cross_fit(outputs, regularization):
         probabilities = fit_and_predict_adaptive(select_rows(outputs, ~held_out), target, regularization)
         predictions.append(FoldPrediction(fold, target['case_ids'], target['y'], probabilities))
     return predictions
+
+
+def evaluate_adaptive_candidates(outputs, c_order=C_ORDER):
+    """`C` 후보를 같은 fold 로 잰다. `(fold 별 지표 행, {후보 이름: fold 예측}, 후보 표)` 를 돌려준다.
+
+    후보 표의 순서가 동률을 가르는 순서다.
+    """
+    rows, predictions, candidates = [], {}, []
+    for regularization in c_order:
+        name = candidate_name(regularization)
+        predictions[name] = adaptive_cross_fit(outputs, regularization)
+        rows += fold_metric_rows(name, predictions[name])
+        candidates.append({'model': name, 'C': regularization})
+    return rows, predictions, pd.DataFrame(candidates)

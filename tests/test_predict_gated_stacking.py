@@ -13,7 +13,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import predict_gated_stacking
-from evaluate_gated_stacking import DEVELOPMENT_PROBS_CSV_NAMES, PROBABILITY_COLUMNS, RUN_SETTINGS_CSV_NAME
+from evaluate_gated_stacking import (DEVELOPMENT_PROBS_CSV_NAMES, FIXED_DEVELOPMENT_PROBS_CSV_NAME, FIXED_NAME,
+                                     PROPOSED_NAME, RUN_SETTINGS_CSV_NAME, probability_columns)
+from gated_models.adaptive_stacking import AdaptiveStack, adaptive_cross_fit
 from gated_models.end_to_end import AUXILIARY_VALUE_COLUMNS, GATE_MEAN_COLUMN, MODEL_NAME, TEST_GATE_OUTPUTS_CSV_NAME
 from gated_models.stacking import cross_fit, fit_stack, stack_inputs
 from stats.metrics import CLASS_LABELS
@@ -22,10 +24,17 @@ from train_gated_end_to_end import PREDICTIONS_CSV_NAME, save_test_predictions
 from trainer.development_cv import pooled
 
 C_OF_ARM = {'gated': 0.1, 'gate_off': 0.01}
+FIXED_C = 1.0
 
 
 def network_inputs(outputs):
     return stack_inputs(outputs['head'], [outputs['radiomics_head'], outputs['dl_head']])
+
+
+def write_probabilities(path, name, predictions):
+    case_ids, folds, y, proba = pooled(predictions)
+    pd.DataFrame(dict(zip(probability_columns(name), (case_ids, folds, [CLASS_LABELS[index] for index in y],
+                                                      *proba.T)))).to_csv(path, index=False)
 
 
 def write_test_outputs(directory, outputs):
@@ -50,23 +59,23 @@ class PredictTests(unittest.TestCase):
         os.makedirs(self.stage2_dir)
         for arm, outputs in self.development.items():
             write_stage1(os.path.join(self.root, arm), outputs)
-            case_ids, folds, y, proba = pooled(cross_fit(network_inputs(outputs), outputs['y'], outputs['folds'],
-                                                         outputs['case_ids'], C_OF_ARM[arm]))
-            pd.DataFrame(dict(zip(PROBABILITY_COLUMNS, (case_ids, folds, [CLASS_LABELS[index] for index in y],
-                                                        *proba.T)))).to_csv(
-                os.path.join(self.stage2_dir, DEVELOPMENT_PROBS_CSV_NAMES[arm]), index=False)
+            write_probabilities(os.path.join(self.stage2_dir, DEVELOPMENT_PROBS_CSV_NAMES[arm]), PROPOSED_NAME,
+                                adaptive_cross_fit(outputs, C_OF_ARM[arm]))
+        gated = self.development['gated']
+        write_probabilities(os.path.join(self.stage2_dir, FIXED_DEVELOPMENT_PROBS_CSV_NAME), FIXED_NAME,
+                            cross_fit(network_inputs(gated), gated['y'], gated['folds'], gated['case_ids'], FIXED_C))
         write_test_outputs(os.path.join(self.root, 'gated'), self.test)
         self.write_settings()
 
-    def write_settings(self, input_set='network'):
+    def write_settings(self):
         pd.DataFrame([{'stage1_dir': os.path.join(self.root, 'gated'), 'gate_off_dir': os.path.join(self.root, 'gate_off'),
-                       'features_sha256': 'a' * 64, 'input_set': input_set, 'C': C_OF_ARM['gated'],
-                       'gate_off_C': C_OF_ARM['gate_off']}]).to_csv(
+                       'features_sha256': 'a' * 64, 'C': C_OF_ARM['gated'], 'gate_off_C': C_OF_ARM['gate_off'],
+                       'fixed_C': FIXED_C}]).to_csv(
             os.path.join(self.stage2_dir, RUN_SETTINGS_CSV_NAME), index=False)
 
     def run_entry(self, **overrides):
         args = SimpleNamespace(**{'stage2_dir': self.stage2_dir, 'arm': 'gated', 'test_dir': None, 'fold_assignment': None,
-                                  'check_folds': False, **overrides})
+                                  'check_folds': False, 'fixed_coefficients': False, **overrides})
         outputs = self.development['gated']
         fold_of_case = dict(zip(outputs['case_ids'], outputs['folds'].tolist()))
         output_dir = os.path.join(self.root, 'out')
@@ -76,11 +85,11 @@ class PredictTests(unittest.TestCase):
 
     def expected(self, arm, target):
         outputs = self.development[arm]
-        return fit_stack(network_inputs(outputs), outputs['y'], C_OF_ARM[arm]).predict_proba(network_inputs(target))
+        return AdaptiveStack(C_OF_ARM[arm]).fit(outputs).predict_proba(target)
 
-    def read_probabilities(self, output_dir):
+    def read_probabilities(self, output_dir, name=PROPOSED_NAME):
         frame = pd.read_csv(os.path.join(output_dir, PREDICTIONS_CSV_NAME))
-        columns = [f'{predict_gated_stacking.MODEL_NAME}_{label}_probability' for label in CLASS_LABELS]
+        columns = [f'{name}_{label}_probability' for label in CLASS_LABELS]
         return frame, frame[columns].to_numpy()
 
     def test_test_rows_get_the_fit_on_every_development_row(self):
@@ -108,7 +117,7 @@ class PredictTests(unittest.TestCase):
         os.remove(os.path.join(self.root, 'gated', PREDICTIONS_CSV_NAME))
         check, output_dir = self.run_entry(check_folds=True)
         self.assertEqual(check['fold'].tolist(), [1, 2, 3, 4, 5])
-        self.assertLess(check['max_abs_difference'].max(), 1e-12)
+        self.assertLess(check['max_abs_difference'].max(), predict_gated_stacking.FOLD_CHECK_TOLERANCE)
         self.assertFalse(os.path.exists(os.path.join(output_dir, PREDICTIONS_CSV_NAME)))
 
     def test_fold_check_stops_when_the_stored_probabilities_differ(self):
@@ -125,10 +134,20 @@ class PredictTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_entry()
 
-    def test_refuses_the_external_input_set(self):
-        self.write_settings(input_set='external')
+    def test_fixed_coefficient_contrast_is_the_stacking_without_the_disagreement_terms(self):
+        _, output_dir = self.run_entry(fixed_coefficients=True)
+        _, proba = self.read_probabilities(output_dir, FIXED_NAME)
+        gated = self.development['gated']
+        expected = fit_stack(network_inputs(gated), gated['y'], FIXED_C).predict_proba(network_inputs(self.test))
+        np.testing.assert_allclose(proba, expected, atol=1e-12)
+
+    def test_fixed_coefficient_fold_check_reads_its_own_selection_probabilities(self):
+        check, _ = self.run_entry(check_folds=True, fixed_coefficients=True)
+        self.assertLess(check['max_abs_difference'].max(), predict_gated_stacking.FOLD_CHECK_TOLERANCE)
+
+    def test_fixed_coefficient_contrast_exists_only_for_the_gated_arm(self):
         with self.assertRaises(ValueError):
-            self.run_entry()
+            self.run_entry(arm='gate_off', fixed_coefficients=True)
 
     def test_stage_1_predictions_are_read_under_the_stage_1_model_name(self):
         frame = pd.read_csv(os.path.join(self.root, 'gated', PREDICTIONS_CSV_NAME))

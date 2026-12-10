@@ -14,9 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluate_development
 from evaluate_development import CANDIDATES, FUSION, PROPOSED, gated_predictions, judge
 from evaluate_gated_stacking import RUN_SETTINGS_CSV_NAME
-from gated_models.stacking import cross_fit, stack_inputs
+from gated_models.adaptive_stacking import adaptive_cross_fit
 from tests.test_gated_stacking import synthetic_outputs, write_stage1
-from trainer.development_cv import FOLD_METRICS, FoldPrediction, pooled
+from trainer.development_cv import FOLD_METRICS, pooled
 
 NAMES = [name for _, name in CANDIDATES]
 
@@ -61,40 +61,24 @@ class GatedPredictionsTests(unittest.TestCase):
         write_stage1(os.path.join(self.root, 'stage1'), self.outputs)
         self.stage2_dir = os.path.join(self.root, 'stage2')
         os.makedirs(self.stage2_dir)
-        self.radiomics_only = synthetic_outputs(seed=3, head=1.5)['head']
 
-    def write_settings(self, input_set, regularization):
+    def write_settings(self, regularization):
         pd.DataFrame([{'stage1_dir': os.path.join(self.root, 'stage1'), 'features_sha256': 'a' * 64,
-                       'input_set': input_set, 'C': regularization}]).to_csv(
-            os.path.join(self.stage2_dir, RUN_SETTINGS_CSV_NAME), index=False)
-
-    def radiomics_predictions(self):
-        return [FoldPrediction(fold, self.outputs['case_ids'][self.outputs['folds'] == fold],
-                               self.outputs['y'][self.outputs['folds'] == fold],
-                               self.radiomics_only[self.outputs['folds'] == fold]) for fold in (1, 2, 3, 4, 5)]
+                       'C': regularization}]).to_csv(os.path.join(self.stage2_dir, RUN_SETTINGS_CSV_NAME), index=False)
 
     def predictions(self, features_sha='a' * 64):
         with mock.patch.object(evaluate_development, 'file_sha256', return_value=features_sha):
-            return gated_predictions(self.stage2_dir, 'features.csv', self.fold_of_case, self.radiomics_predictions())
+            return gated_predictions(self.stage2_dir, 'features.csv', self.fold_of_case)
 
     def test_head_is_the_stage_1_output_and_stage_2_is_the_recorded_stacking(self):
-        self.write_settings('network', 0.1)
+        self.write_settings(0.1)
         head, stage2, settings = self.predictions()
         np.testing.assert_allclose(pooled(head)[3], self.outputs['head'], atol=1e-12)
-        X = stack_inputs(self.outputs['head'], [self.outputs['radiomics_head'], self.outputs['dl_head']])
-        expected = cross_fit(X, self.outputs['y'], self.outputs['folds'], self.outputs['case_ids'], 0.1)
-        np.testing.assert_allclose(pooled(stage2)[3], pooled(expected)[3], atol=1e-9)
-        self.assertEqual((settings['input_set'], settings['C']), ('network', 0.1))
-
-    def test_external_input_set_appends_the_radiomics_only_probabilities(self):
-        self.write_settings('external', 1.0)
-        _, stage2, _ = self.predictions()
-        X = stack_inputs(self.outputs['head'], [self.radiomics_only])
-        expected = cross_fit(X, self.outputs['y'], self.outputs['folds'], self.outputs['case_ids'], 1.0)
-        np.testing.assert_allclose(pooled(stage2)[3], pooled(expected)[3], atol=1e-9)
+        np.testing.assert_allclose(pooled(stage2)[3], pooled(adaptive_cross_fit(self.outputs, 0.1))[3], atol=1e-9)
+        self.assertEqual(settings['C'], 0.1)
 
     def test_refuses_a_stage_2_selected_on_another_features_csv(self):
-        self.write_settings('network', 0.1)
+        self.write_settings(0.1)
         with self.assertRaises(RuntimeError):
             self.predictions(features_sha='c' * 64)
 

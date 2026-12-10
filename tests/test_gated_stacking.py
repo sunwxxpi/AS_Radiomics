@@ -13,6 +13,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import evaluate_gated_stacking
+from gated_models.adaptive_stacking import adaptive_cross_fit, candidate_name as adaptive_candidate_name
 from gated_models.end_to_end import (AUXILIARY_VALUE_COLUMNS, DEVELOPMENT_GATE_OUTPUTS_CSV_NAME,
                                      DEVELOPMENT_PROBS_CSV_NAME, FOLD_EPOCHS_CSV_NAME, GATE_MEAN_COLUMN,
                                      PROBABILITY_VALUE_COLUMNS)
@@ -188,28 +189,51 @@ class RunTests(unittest.TestCase):
         args = SimpleNamespace(stage1_dir=os.path.join(self.root, 'gated'), gate_off_dir=os.path.join(self.root, 'fixed'),
                                features=self.features, mode='multi', fold_assignment=None)
         fold_of_case = dict(zip(self.gated['case_ids'], self.gated['folds'].tolist()))
-        uninformative = synthetic_outputs(seed=2, head=0.0)['head']
         with mock.patch.object(evaluate_gated_stacking, 'load_fold_assignment', return_value=fold_of_case), \
-                mock.patch.object(evaluate_gated_stacking, 'file_sha256', return_value=features_sha), \
-                mock.patch.object(evaluate_gated_stacking, 'radiomics_only_probabilities', return_value=uninformative):
+                mock.patch.object(evaluate_gated_stacking, 'file_sha256', return_value=features_sha):
             evaluate_gated_stacking.run(args, self.output_dir)
 
     def read(self, name):
         return pd.read_csv(os.path.join(self.output_dir, name))
 
-    def test_selects_the_stage_2_and_gives_gate_off_the_same_inputs(self):
+    def test_selects_the_c_of_the_adaptive_stage_2_for_each_arm(self):
         self.run_evaluation()
-        selection = self.read(evaluate_gated_stacking.SELECTION_CSV_NAME)
-        self.assertEqual(len(selection), len(INPUT_SETS) * len(C_ORDER))
-        chosen = selection.loc[selection['selected']].iloc[0]
-        self.assertEqual(chosen['input_set'], 'network')
-
-        gate_off = self.read(evaluate_gated_stacking.GATE_OFF_SELECTION_CSV_NAME)
-        self.assertEqual(set(gate_off['input_set']), {'network'})
-        self.assertEqual(len(gate_off), len(C_ORDER))
-
         settings = self.read(evaluate_gated_stacking.RUN_SETTINGS_CSV_NAME).iloc[0]
-        self.assertEqual((settings['input_set'], settings['C']), (chosen['input_set'], chosen['C']))
+        for name, column in ((evaluate_gated_stacking.SELECTION_CSV_NAME, 'C'),
+                             (evaluate_gated_stacking.GATE_OFF_SELECTION_CSV_NAME, 'gate_off_C')):
+            selection = self.read(name)
+            self.assertEqual(selection['model'].tolist(), [adaptive_candidate_name(value) for value in C_ORDER])
+            self.assertEqual(settings[column], selection.loc[selection['selected']].iloc[0]['C'])
+
+    def test_selected_probabilities_are_the_adaptive_cross_fit(self):
+        self.run_evaluation()
+        settings = self.read(evaluate_gated_stacking.RUN_SETTINGS_CSV_NAME).iloc[0]
+        frame = self.read(evaluate_gated_stacking.DEVELOPMENT_PROBS_CSV_NAMES['gated'])
+        expected = pooled(adaptive_cross_fit(self.gated, float(settings['C'])))[3]
+        np.testing.assert_allclose(frame.iloc[:, 3:].to_numpy(), expected, atol=1e-12)
+
+    def test_fixed_coefficient_contrast_is_selected_on_the_same_three_heads(self):
+        self.run_evaluation()
+        selection = self.read(evaluate_gated_stacking.FIXED_SELECTION_CSV_NAME)
+        self.assertEqual(selection['model'].tolist(), [candidate_name('network', value) for value in C_ORDER])
+        chosen = selection.loc[selection['selected']].iloc[0]
+        settings = self.read(evaluate_gated_stacking.RUN_SETTINGS_CSV_NAME).iloc[0]
+        self.assertEqual(settings['fixed_C'], chosen['C'])
+        frame = self.read(evaluate_gated_stacking.FIXED_DEVELOPMENT_PROBS_CSV_NAME)
+        self.assertEqual(list(frame.columns), list(evaluate_gated_stacking.probability_columns(
+            evaluate_gated_stacking.FIXED_NAME)))
+        X = stack_inputs(self.gated['head'], [self.gated['radiomics_head'], self.gated['dl_head']])
+        expected = pooled(cross_fit(X, self.gated['y'], self.gated['folds'], self.gated['case_ids'], chosen['C']))[3]
+        np.testing.assert_allclose(frame.iloc[:, 3:].to_numpy(), expected, atol=1e-12)
+
+    def test_coefficients_are_listed_per_disagreement_percentile_and_output_grade(self):
+        self.run_evaluation()
+        coefficients = self.read(evaluate_gated_stacking.COEFFICIENTS_CSV_NAME)
+        self.assertEqual(coefficients['disagreement_percentile'].tolist(),
+                         [value for value in evaluate_gated_stacking.DISAGREEMENT_PERCENTILES for _ in CLASS_LABELS])
+        self.assertEqual(coefficients['output'].tolist(),
+                         list(CLASS_LABELS) * len(evaluate_gated_stacking.DISAGREEMENT_PERCENTILES))
+        self.assertTrue(coefficients['disagreement'].is_monotonic_increasing)
 
     def test_gate_ablation_pairs_both_stages(self):
         self.run_evaluation()
@@ -224,7 +248,8 @@ class RunTests(unittest.TestCase):
         self.run_evaluation()
         for name in evaluate_gated_stacking.DEVELOPMENT_PROBS_CSV_NAMES.values():
             frame = self.read(name)
-            self.assertEqual(list(frame.columns), list(evaluate_gated_stacking.PROBABILITY_COLUMNS))
+            self.assertEqual(list(frame.columns), list(evaluate_gated_stacking.probability_columns(
+                evaluate_gated_stacking.PROPOSED_NAME)))
             self.assertEqual(frame['case_id'].tolist(), self.gated['case_ids'].tolist())
             np.testing.assert_allclose(frame.iloc[:, 3:].sum(axis=1), 1.0)
 
