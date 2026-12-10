@@ -11,11 +11,15 @@ import sys
 
 import numpy as np
 import pandas as pd
+from scipy.special import logit
+from scipy.stats import chi2
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from evaluate_gated_stacking import PROPOSED_NAME
+from gated_models.stacking import LOG_FLOOR
 from stats.metrics import CLASS_LABELS
 from stats.resampling import percentile_ci, stratified_resample_indices, two_sided_p_value
 
@@ -33,6 +37,9 @@ RANDOM_STATE = 42
 SEVERE = CLASS_LABELS.index('severe')
 NONSEVERE = CLASS_LABELS.index('nonsevere')
 PROBABILITY_COLUMNS = ('p_normal', 'p_nonsevere', 'p_severe')
+CAC_MODEL = 'AV_CAC sex-indexed'
+COMBINED = 'AV_CAC sex-indexed + Proposed'
+COMBINATION_MODELS = (CAC_MODEL, 'Proposed', COMBINED)
 
 
 def parse_args():
@@ -46,13 +53,18 @@ def parse_args():
     return parser.parse_args()
 
 
-def indexed_cac(cac, sex):
-    """AV_CAC 를 성별 severe 기준으로 나눈 값. 1 이상이면 기준을 넘는다."""
+def indexed_threshold(sex):
+    """환자마다 성별 severe 기준(AU)."""
     sex = np.asarray(sex, dtype=object)
     unknown = sorted(set(sex.tolist()) - set(SEVERE_THRESHOLD_AU))
     if unknown:
         raise ValueError(f"기준이 없는 성별 {unknown}")
-    return np.asarray(cac, dtype=float) / np.array([SEVERE_THRESHOLD_AU[value] for value in sex])
+    return np.array([SEVERE_THRESHOLD_AU[value] for value in sex])
+
+
+def indexed_cac(cac, sex):
+    """AV_CAC 를 성별 severe 기준으로 나눈 값. 1 이상이면 기준을 넘는다."""
+    return np.asarray(cac, dtype=float) / indexed_threshold(sex)
 
 
 def load_cac(cohort_csv, crf_csv):
@@ -74,7 +86,8 @@ def load_proposed(path, label_column, probability_column):
     frame = pd.read_csv(path)
     columns = {probability_column.format(label=label): name for label, name in zip(CLASS_LABELS, PROBABILITY_COLUMNS)}
     frame = frame.rename(columns=columns)
-    return frame[['case_id', label_column, *PROBABILITY_COLUMNS]].rename(columns={label_column: 'label'})
+    keep = ['case_id', label_column, *PROBABILITY_COLUMNS] + (['fold'] if 'fold' in frame.columns else [])
+    return frame[keep].rename(columns={label_column: 'label'})
 
 
 def assemble(cases, proposed):
@@ -148,6 +161,71 @@ def threshold_rows(frame, split, n_bootstrap=N_BOOTSTRAP, random_state=RANDOM_ST
     return rows
 
 
+def combination_features(frame, model):
+    """로지스틱 회귀의 입력. AV_CAC 는 성별 기준으로 나눈 값의 log 로, Proposed 는 P(severe) 의 logit 으로 넣는다.
+
+    성별을 따로 된 계수로 두면 fold 마다 그 계수가 흔들려 held-out 점수를 이어 붙였을 때 CAC 쪽만 손해를 본다.
+    """
+    columns = {CAC_MODEL: [np.log1p(frame['cac']) - np.log(indexed_threshold(frame['sex']))],
+               'Proposed': [logit(np.clip(frame['p_severe'], LOG_FLOOR, 1 - LOG_FLOOR))]}
+    columns[COMBINED] = columns[CAC_MODEL] + columns['Proposed']
+    return np.column_stack(columns[model])
+
+
+def fit_combination(frame, model):
+    target = (frame['y'].to_numpy() == SEVERE).astype(int)
+    return LogisticRegression(penalty=None, max_iter=1000).fit(combination_features(frame, model), target)
+
+
+def log_likelihood(fitted, frame, model):
+    target = (frame['y'].to_numpy() == SEVERE).astype(int)
+    proba = fitted.predict_proba(combination_features(frame, model))[:, 1]
+    return float(np.sum(target * np.log(proba) + (1 - target) * np.log(1 - proba)))
+
+
+def combination_rows(development, test, n_bootstrap=N_BOOTSTRAP, random_state=RANDOM_STATE):
+    """성별 보정 AV_CAC, Proposed, 둘을 합친 로지스틱 회귀의 severe AUROC 와 합친 모형과의 짝 Δ.
+
+    development 는 fold 마다 나머지 fold 로 맞춘 held-out 점수이고, test 는 development 전부로 맞춘 모형의 점수다.
+    development 행의 LR 검정은 development 전부로 맞춘 내포 모형끼리의 우도비 검정이다.
+    """
+    scores = {'development': {}, 'test': {}}
+    for model in COMBINATION_MODELS:
+        held_out = np.empty(len(development))
+        for fold in sorted(development['fold'].unique()):
+            rows = (development['fold'] == fold).to_numpy()
+            fitted = fit_combination(development[~rows], model)
+            held_out[rows] = fitted.predict_proba(combination_features(development[rows], model))[:, 1]
+        scores['development'][model] = held_out
+        scores['test'][model] = fit_combination(development, model).predict_proba(combination_features(test, model))[:, 1]
+
+    combined_fit = fit_combination(development, COMBINED)
+    combined_likelihood = log_likelihood(combined_fit, development, COMBINED)
+    rows = []
+    for split, frame in (('development', development), ('test', test)):
+        target = (frame['y'].to_numpy() == SEVERE).astype(int)
+        indices = stratified_resample_indices(target, n_bootstrap, random_state)
+        draws = {model: np.array([roc_auc_score(target[draw], score[draw]) for draw in indices])
+                 for model, score in scores[split].items()}
+        for model, score in scores[split].items():
+            low, high = percentile_ci(draws[model])
+            row = {'split': split, 'model': model, 'n': len(target), 'n_severe': int(target.sum()),
+                   'auroc': roc_auc_score(target, score), 'ci_low': low, 'ci_high': high}
+            if model != COMBINED:
+                delta = draws[COMBINED] - draws[model]
+                delta_low, delta_high = percentile_ci(delta)
+                row.update({'combined_minus_model': roc_auc_score(target, scores[split][COMBINED]) - row['auroc'],
+                            'combined_minus_model_ci_low': delta_low, 'combined_minus_model_ci_high': delta_high,
+                            'p_value': two_sided_p_value(delta)})
+                if split == 'development':
+                    reduced = log_likelihood(fit_combination(development, model), development, model)
+                    df = combination_features(development, COMBINED).shape[1] - combination_features(development, model).shape[1]
+                    statistic = 2.0 * (combined_likelihood - reduced)
+                    row.update({'lr_test_chi2': statistic, 'lr_test_df': df, 'lr_test_p': float(chi2.sf(statistic, df))})
+            rows.append(row)
+    return rows
+
+
 def run(args):
     cases = load_cac(args.cohort, args.crf)
     splits = {
@@ -156,16 +234,18 @@ def run(args):
         'test': load_proposed(os.path.join(args.stage2_dir, TEST_PROBS), 'actual_label',
                               f'{PROPOSED_NAME}_{{label}}_probability'),
     }
-    coverage, auroc, threshold = [], [], []
+    coverage, auroc, threshold, subsets = [], [], [], {}
     for split, proposed in splits.items():
         frame = assemble(cases, proposed)
         coverage += coverage_rows(frame, split)
-        subset = as_with_cac(frame)
-        auroc += binary_auroc_rows(subset, split, args.n_bootstrap, args.random_state)
-        threshold += threshold_rows(subset, split, args.n_bootstrap, args.random_state)
+        subsets[split] = as_with_cac(frame)
+        auroc += binary_auroc_rows(subsets[split], split, args.n_bootstrap, args.random_state)
+        threshold += threshold_rows(subsets[split], split, args.n_bootstrap, args.random_state)
+    combination = combination_rows(subsets['development'], subsets['test'], args.n_bootstrap, args.random_state)
 
     os.makedirs(args.output_dir, exist_ok=True)
-    tables = {'coverage.csv': coverage, 'severe_auroc.csv': auroc, 'severe_threshold.csv': threshold}
+    tables = {'coverage.csv': coverage, 'severe_auroc.csv': auroc, 'severe_threshold.csv': threshold,
+              'severe_combination.csv': combination}
     for name, rows in tables.items():
         table = pd.DataFrame(rows)
         table.to_csv(os.path.join(args.output_dir, name), index=False)
